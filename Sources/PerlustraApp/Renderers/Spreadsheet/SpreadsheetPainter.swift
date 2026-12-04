@@ -28,7 +28,7 @@ extension SpreadsheetRenderer {
 
     func look(_ sr: Int, _ c: Int, value: CellValue, colorOverride: RGBA?) -> CellLook {
         let key = Sheet.key(sr, c)
-        let styleID = sheet.styleIDs[key] ?? 0
+        let styleID = sheet.styleID(row: sr, column: c)
         let style = workbook.style(sheetIndex, sr, c)
         let numeric: Bool = {
             if case .number = value { return true }; if case .date = value { return true }; return false
@@ -75,6 +75,11 @@ extension SpreadsheetRenderer {
             numeric
             ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: bold ? .semibold : .regular)
             : NSFont.systemFont(ofSize: size, weight: bold ? .semibold : .regular)
+        if let name = style?.fontName,
+            let named = NSFontManager.shared.font(withFamily: name, traits: bold ? .boldFontMask : [], weight: bold ? 9 : 5, size: size)
+        {
+            f = named
+        }
         if style?.italic == true { f = NSFontManager.shared.convert(f, toHaveTrait: .italicFontMask) }
 
         let align: NSTextAlignment
@@ -269,7 +274,7 @@ extension SpreadsheetRenderer {
         }
         for g in rects {
             guard var rr = L.rect(g) else { continue }
-            if g.r0 == g.r1 && g.c0 == g.c1, let a = cellArea(row: g.r0, col: g.c0) { rr = a }
+            if g.kind == .cells && g.r0 == g.r1 && g.c0 == g.c1, let a = cellArea(row: g.r0, col: g.c0) { rr = a }
             guard rr.intersects(dirty.insetBy(dx: -2, dy: -2)) else { continue }
             if g.cellCount > 1 && mergeArea(row: g.r0, col: g.c0)?.area != g {
                 Theme.emberNS.withAlphaComponent(0.11).setFill()
@@ -280,7 +285,7 @@ extension SpreadsheetRenderer {
             p.lineWidth = 1
             p.stroke()
         }
-        if active.row < visible.count, let a = cellArea(row: active.row, col: active.col), a.intersects(dirty.insetBy(dx: -2, dy: -2)) {
+        if active.row < visible.count, let a = activeOutline(at: active, kind: rects.last?.kind), a.intersects(dirty.insetBy(dx: -2, dy: -2)) {
             Theme.emberNS.setStroke()
             let p = NSBezierPath(rect: a.insetBy(dx: 1, dy: 1))
             p.lineWidth = 2

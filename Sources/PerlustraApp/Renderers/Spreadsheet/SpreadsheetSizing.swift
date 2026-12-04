@@ -7,7 +7,7 @@ extension SpreadsheetRenderer {
 
     func gridResizeColumn(_ c: Int, width: CGFloat, done: Bool) {
         if resizeSnapshot == nil { resizeSnapshot = snapshot() }
-        doc.setColumnWidth(SheetMetrics.chars(px: width / zoom), sheet: sheetIndex, column: c, persist: editingEnabled)
+        doc.setColumnWidth(SheetMetrics.chars(px: width / zoom), sheet: sheetIndex, column: c, persist: canFormat)
         if done {
             rebuildFitHeights()
             finishResize(name: "调整列宽")
@@ -19,7 +19,7 @@ extension SpreadsheetRenderer {
         guard row < visible.count else { return }
         if resizeSnapshot == nil { resizeSnapshot = snapshot() }
         let sr = visible[row]
-        doc.setRowHeight(Double(height / zoom / SheetMetrics.ptToPx), sheet: sheetIndex, row: sr, persist: editingEnabled)
+        doc.setRowHeight(Double(height / zoom / SheetMetrics.ptToPx), sheet: sheetIndex, row: sr, persist: canFormat)
         if done {
             finishResize(name: "调整行高")
         }
@@ -37,7 +37,7 @@ extension SpreadsheetRenderer {
             if lk.wraps { continue }
             w = max(w, (formatted.text as NSString).size(withAttributes: [.font: lk.font]).width / zoom + SheetMetrics.padX * 2 + 4)
         }
-        doc.setColumnWidth(SheetMetrics.chars(px: min(900, ceil(w))), sheet: sheetIndex, column: c, persist: editingEnabled)
+        doc.setColumnWidth(SheetMetrics.chars(px: min(900, ceil(w))), sheet: sheetIndex, column: c, persist: canFormat)
         resizeSnapshot = before
         finishResize(name: "调整列宽")
         rebuildFitHeights()
@@ -47,8 +47,8 @@ extension SpreadsheetRenderer {
     private func finishResize(name: String) {
         guard let before = resizeSnapshot else { return }
         resizeSnapshot = nil
-        // Only a saved change when editing is on; otherwise (and in text files) it is a view setting.
-        guard workbook.csv == nil, editingEnabled else { return }
+        // Only a workbook with an Excel package can persist custom dimensions.
+        guard canFormat else { return }
         registerUndo(restoring: before, name: name)
         markDirty()
     }

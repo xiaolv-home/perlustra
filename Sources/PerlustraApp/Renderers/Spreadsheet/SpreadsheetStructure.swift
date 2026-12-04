@@ -22,6 +22,7 @@ extension SpreadsheetRenderer {
     func restore(_ s: Snapshot, name: String) {
         endEditing(commit: false)
         registerUndo(restoring: snapshot(), name: name)
+        copiedCells = nil
         doc = s.doc
         queries = s.queries
         if sheetIndex != s.sheetIndex { sheetIndex = s.sheetIndex }
@@ -34,46 +35,42 @@ extension SpreadsheetRenderer {
 
     /// Inserts as many rows as are selected, above or below the selection (sheet order).
     func insertRows(below: Bool) {
-        guard let g = rects.last, !visible.isEmpty else { return }
-        let r0 = max(0, min(g.r0, visible.count - 1)), r1 = max(r0, min(g.r1, visible.count - 1))
-        let n = r1 - r0 + 1
-        let at = below ? visible[r1] + 1 : visible[r0]
-        perform([.insertRows(at: at, count: n)], name: "插入行")
-        // Select the new rows.
-        if let a = viewRow(ofSheetRow: at), let b = viewRow(ofSheetRow: at + n - 1), let first = layout.cols.first, let last = layout.cols.last {
+        let ranges = Self.runs(selectedRows)
+        guard let first = ranges.last else { return }
+        perform(ranges.map { .insertRows(at: below ? $0.upperBound : $0.lowerBound, count: $0.count) }, name: "插入行")
+        let at = below ? first.upperBound : first.lowerBound
+        if let a = viewRow(ofSheetRow: at), let b = viewRow(ofSheetRow: at + first.count - 1), let left = layout.cols.first, let right = layout.cols.last {
             gridSelect(
-                [GridRect(GridPoint(row: a, col: first), GridPoint(row: b, col: last))], active: GridPoint(row: a, col: active.col),
-                anchor: GridPoint(row: a, col: first))
+                [GridRect(GridPoint(row: a, col: left), GridPoint(row: b, col: right), kind: .rows)], active: GridPoint(row: a, col: active.col),
+                anchor: GridPoint(row: a, col: left))
         }
     }
 
     func insertColumns(right: Bool) {
-        guard let g = rects.last else { return }
-        let cols = layout.cols.filter { $0 >= g.c0 && $0 <= g.c1 }
-        guard let first = cols.first, let last = cols.last else { return }
-        let n = cols.count
-        let at = right ? last + 1 : first
-        perform([.insertColumns(at: at, count: n)], name: "插入列")
-        if !visible.isEmpty {
+        let ranges = Self.runs(selectedColumns)
+        guard let first = ranges.last else { return }
+        perform(ranges.map { .insertColumns(at: right ? $0.upperBound : $0.lowerBound, count: $0.count) }, name: "插入列")
+        let at = right ? first.upperBound : first.lowerBound
+        if !visible.isEmpty, layout.position(of: at) != nil {
             gridSelect(
-                [GridRect(GridPoint(row: 0, col: at), GridPoint(row: visible.count - 1, col: at + n - 1))],
+                [GridRect(GridPoint(row: 0, col: at), GridPoint(row: visible.count - 1, col: at + first.count - 1), kind: .columns)],
                 active: GridPoint(row: active.row, col: at), anchor: GridPoint(row: 0, col: at))
         }
     }
 
-    func deleteSelectedRows() {
+    var selectedRows: Set<Int> {
         var rows = Set<Int>()
-        for g in rects { for r in max(0, g.r0)...min(g.r1, visible.count - 1) where r >= 0 { rows.insert(visible[r]) } }
-        guard !rows.isEmpty else { return }
-        perform(Self.runs(rows).map { .deleteRows(at: $0.lowerBound, count: $0.count) }, name: "删除行")
+        for g in rects { for r in visible.indices.clamped(to: g.r0..<(g.r1 + 1)) { rows.insert(visible[r]) } }
+        return rows
     }
 
-    func deleteSelectedColumns() {
-        var cols = Set<Int>()
-        for g in rects { for c in layout.cols where c >= g.c0 && c <= g.c1 { cols.insert(c) } }
-        guard !cols.isEmpty else { return }
-        perform(Self.runs(cols).map { .deleteColumns(at: $0.lowerBound, count: $0.count) }, name: "删除列")
+    var selectedColumns: Set<Int> {
+        Set(layout.cols.filter { c in rects.contains { ($0.c0...$0.c1).contains(c) } })
     }
+
+    func deleteSelectedRows() { perform(Self.runs(selectedRows).map { .deleteRows(at: $0.lowerBound, count: $0.count) }, name: "删除行") }
+
+    func deleteSelectedColumns() { perform(Self.runs(selectedColumns).map { .deleteColumns(at: $0.lowerBound, count: $0.count) }, name: "删除列") }
 
     /// Consecutive runs, last first, so deleting one never shifts the next.
     static func runs(_ s: Set<Int>) -> [Range<Int>] {
@@ -89,24 +86,26 @@ extension SpreadsheetRenderer {
     /// The selection as a sheet range, when its rows are consecutive in the sheet
     /// (not scattered by sorting or filtering).
     var selectedSheetRange: MergeRange? {
-        guard let g = rects.last, g.r0 >= 0, g.r1 < visible.count else { return nil }
+        guard rects.count == 1, let g = rects.first, g.kind == .cells, g.r0 >= 0, g.r1 < visible.count else { return nil }
         let rows = visible[g.r0...g.r1]
-        guard let first = rows.first, let last = rows.last, last - first == rows.count - 1 else { return nil }
+        guard let first = rows.first, let last = rows.last, rows.enumerated().allSatisfy({ $0.element == first + $0.offset }),
+            layout.cols.filter({ (g.c0...g.c1).contains($0) }).count == g.c1 - g.c0 + 1
+        else { return nil }
         return MergeRange(r0: first, c0: g.c0, r1: last, c1: g.c1)
     }
 
     var canMergeSelection: Bool {
-        guard let m = selectedSheetRange, m.r1 > m.r0 || m.c1 > m.c0 else { return false }
+        guard canFormat, let m = selectedSheetRange, m.r1 > m.r0 || m.c1 > m.c0 else { return false }
         return !sheet.merges.contains(m)
     }
 
     var canUnmergeSelection: Bool {
-        guard let m = selectedSheetRange else { return false }
+        guard canFormat, let m = selectedSheetRange else { return false }
         return sheet.merges.contains { $0.overlaps(m) }
     }
 
     func mergeSelection() {
-        guard viewMode == 0 else { return }
+        guard canFormat else { return }
         guard let m = selectedSheetRange, m.r1 > m.r0 || m.c1 > m.c0 else {
             host?.showNotice("筛选或排序打乱了行的顺序，无法合并；请先清除筛选和排序", style: .warning, action: nil)
             return
@@ -128,6 +127,7 @@ extension SpreadsheetRenderer {
     }
 
     func commitMerge(_ m: MergeRange) {
+        guard canFormat else { return }
         endEditing(commit: true)
         let before = snapshot()
         doc.merge(m, sheet: sheetIndex)
@@ -142,7 +142,7 @@ extension SpreadsheetRenderer {
     }
 
     func unmergeSelection() {
-        guard viewMode == 0, let m = selectedSheetRange else { return }
+        guard canFormat, let m = selectedSheetRange else { return }
         endEditing(commit: true)
         let before = snapshot()
         guard doc.unmerge(m, sheet: sheetIndex) > 0 else { return }
@@ -154,7 +154,7 @@ extension SpreadsheetRenderer {
     }
 
     func perform(_ ops: [StructOp], name: String) {
-        guard viewMode == 0, !ops.isEmpty else { return }
+        guard gridEditable, !ops.isEmpty else { return }
         endEditing(commit: true)
         let before = snapshot()
         doc.perform(ops, sheet: sheetIndex)

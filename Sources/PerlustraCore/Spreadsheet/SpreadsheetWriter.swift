@@ -6,8 +6,11 @@ import Foundation
 public struct SheetLayoutEdits: Sendable, Equatable {
     public var rows = Set<Int>()
     public var cols = Set<Int>()
+    var rowVisibility = Set<Int>()
+    var columnVisibility = Set<Int>()
+    var freezeRowsChanged = false
     public init() {}
-    public var isEmpty: Bool { rows.isEmpty && cols.isEmpty }
+    public var isEmpty: Bool { rows.isEmpty && cols.isEmpty && rowVisibility.isEmpty && columnVisibility.isEmpty && !freezeRowsChanged }
 }
 
 public enum XLSXPatcher {
@@ -20,6 +23,15 @@ public enum XLSXPatcher {
         structure: [Int: [StructOp]] = [:], layout: [Int: SheetLayoutEdits] = [:],
         mergesChanged: Set<Int> = []
     ) throws {
+        try saveEdits(
+            base: base, to: dest, workbook: wb, edited: edited, structure: structure, layout: layout, mergesChanged: mergesChanged, formatted: [:], derived: [])
+    }
+
+    static func saveEdits(
+        base: URL, to dest: URL, workbook wb: Workbook, edited: [Int: Set<Int>], structure: [Int: [StructOp]], layout: [Int: SheetLayoutEdits],
+        mergesChanged: Set<Int>, formatted: [Int: Set<Int>], derived: [DerivedCellFormat],
+        recalculated: [Int: Set<Int>] = [:], formulaRemoved: Bool = false, addedSheets: [Int] = [], renamedSheets: [Int: String] = [:]
+    ) throws {
         let parts = try ArchiveReader.extractAll(url: base) { _ in true }
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("perlustra-xlsx-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: work) }
@@ -28,17 +40,25 @@ public enum XLSXPatcher {
             try FileManager.default.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: f)
         }
-        var touchedFormulas = false
+        let finalSheetNames = Dictionary(uniqueKeysWithValues: renamedSheets.map { ($0.value, wb.sheets[$0.key].name) })
+        try XLSXWorksheetWriter.rename(finalSheetNames, in: work, parts: parts.keys)
+        try XLSXWorksheetWriter.append(addedSheets.map { wb.sheets[$0] }, in: work)
+        try XLSXStyleWriter.write(derived, originalCount: wb.styles.count - derived.count, in: work)
+        var touchedFormulas = formulaRemoved
         let sheetsToWrite = Set(edited.filter { !$0.value.isEmpty }.keys)
             .union(structure.filter { !$0.value.isEmpty }.keys)
             .union(layout.filter { !$0.value.isEmpty }.keys)
-            .union(mergesChanged)
+            .union(mergesChanged).union(formatted.filter { !$0.value.isEmpty }.keys).union(recalculated.filter { !$0.value.isEmpty }.keys)
         for si in sheetsToWrite.sorted() {
             guard wb.sheets.indices.contains(si), let part = wb.sheets[si].sourcePart else {
                 throw SaveError("找不到工作表 \(si + 1) 在原文件中的位置")
             }
             let url = work.appendingPathComponent(part)
             guard var xml = try? String(contentsOf: url, encoding: .utf8) else { throw SaveError("无法读取 \(part)") }
+            if xml.range(of: #"<[^>]*\s[\w:.-]+\s*=\s*'"#, options: .regularExpression) != nil {
+                xml = try XMLDocument(xmlString: xml, options: [.nodePreserveWhitespace, .nodeLoadExternalEntitiesNever]).xmlString(
+                    options: .nodeCompactEmptyElement)
+            }
             let sheet = wb.sheets[si]
             let keys = edited[si] ?? []
             let ops = structure[si] ?? []
@@ -52,27 +72,38 @@ public enum XLSXPatcher {
             } else if mergesChanged.contains(si) {
                 xml = rewriteMerges(xml, sheet: sheet, prefix: prefix)
             }
-            if !ops.isEmpty || !lay.cols.isEmpty {
-                xml = updateCols(xml, ops: ops, widths: lay.cols, sheet: sheet, prefix: prefix)
+            if !ops.isEmpty || !lay.cols.isEmpty || !lay.columnVisibility.isEmpty {
+                xml = updateCols(xml, ops: ops, widths: lay.cols, visibility: lay.columnVisibility, sheet: sheet, prefix: prefix)
             }
-            let patched = try patchSheet(xml, sheet: sheet, keys: keys, heightRows: lay.rows)
-            try patched.write(to: url, atomically: true, encoding: .utf8)
+            if lay.freezeRowsChanged { xml = try XLSXPaneWriter.freezeRows(sheet.frozenRows, in: xml, prefix: prefix) }
+            let patched = try patchSheet(
+                xml, sheet: sheet, keys: keys, heightRows: lay.rows, visibility: lay.rowVisibility, formatted: formatted[si] ?? [],
+                recalculated: recalculated[si] ?? [])
+            try writeXML(patched, to: url)
         }
         if structure.values.contains(where: { !$0.isEmpty }) {
             adjustWorkbookReferences(work: work, workbook: wb, structure: structure)
         }
         // Ask Excel/WPS/Numbers to recalculate on open; drop the now-stale calculation chain.
         let wbURL = work.appendingPathComponent("xl/workbook.xml")
-        if var w = try? String(contentsOf: wbURL, encoding: .utf8) {
+        if (edited.values.contains { !$0.isEmpty } || touchedFormulas), var w = try? String(contentsOf: wbURL, encoding: .utf8) {
             w = forceFullCalc(w)
-            try w.write(to: wbURL, atomically: true, encoding: .utf8)
+            try writeXML(w, to: wbURL)
         }
         if touchedFormulas { removeCalcChain(work) }
         let tmp = AtomicWrite.tempNear(dest, ext: "xlsx")
+        defer { try? FileManager.default.removeItem(at: tmp) }
         try Zip.pack(directory: work, to: tmp)
         // Sanity check: the result must read back before it replaces anything.
         _ = try SpreadsheetReader.readXLSX(url: tmp)
         try AtomicWrite.replace(dest, with: tmp)
+    }
+
+    private static func writeXML(_ xml: String, to url: URL) throws {
+        let data = Data(xml.utf8)
+        let parser = XMLParser(data: data)
+        guard parser.parse(), parser.parserError == nil else { throw SaveError("生成的 \(url.lastPathComponent) 无法通过 XML 校验") }
+        try data.write(to: url)
     }
 
     /// Namespace prefix used for SpreadsheetML elements (usually none, sometimes "x:").
@@ -111,6 +142,20 @@ public enum XLSXPatcher {
             if formula != nil {
                 return "<\(tag) r=\"\(ref(r, c))\"\(s) t=\"str\">\(f)<\(prefix)v>\(XMLEscape.text(t))</\(prefix)v></\(tag)>"
             }
+            if let runs = sheet.richText[key], !runs.isEmpty {
+                let body = runs.map { run in
+                    var props = ""
+                    for (name, flag) in [("b", run.bold), ("i", run.italic), ("strike", run.strike)] {
+                        if let flag { props += "<\(prefix)\(name) val=\"\(flag ? 1 : 0)\"/>" }
+                    }
+                    if let color = run.color { props += "<\(prefix)color rgb=\"\(color.hex)\"/>" }
+                    if let size = run.size { props += "<\(prefix)sz val=\"\(size)\"/>" }
+                    if let underline = run.underline { props += "<\(prefix)u val=\"\(underline ? "single" : "none")\"/>" }
+                    let pr = props.isEmpty ? "" : "<\(prefix)rPr>\(props)</\(prefix)rPr>"
+                    return "<\(prefix)r>\(pr)<\(prefix)t xml:space=\"preserve\">\(XMLEscape.text(run.text))</\(prefix)t></\(prefix)r>"
+                }.joined()
+                return "<\(tag) r=\"\(ref(r, c))\"\(s) t=\"inlineStr\"><\(prefix)is>\(body)</\(prefix)is></\(tag)>"
+            }
             let space = t.hasPrefix(" ") || t.hasSuffix(" ") || t.contains("\n") ? " xml:space=\"preserve\"" : ""
             return "<\(tag) r=\"\(ref(r, c))\"\(s) t=\"inlineStr\"><\(prefix)is><\(prefix)t\(space)>\(XMLEscape.text(t))</\(prefix)t></\(prefix)is></\(tag)>"
         }
@@ -136,7 +181,11 @@ public enum XLSXPatcher {
         return try NSRegularExpression(pattern: "<\(p)c\\b([^>]*?)(/>|>(.*?)</\(p)c>)", options: [.dotMatchesLineSeparators])
     }
 
-    static func patchSheet(_ xml: String, sheet: Sheet, keys: Set<Int>, heightRows: Set<Int> = []) throws -> String {
+    static func patchSheet(
+        _ xml: String, sheet: Sheet, keys: Set<Int>, heightRows: Set<Int> = [], visibility: Set<Int> = [], formatted: Set<Int> = [], recalculated: Set<Int> = []
+    ) throws
+        -> String
+    {
         let prefix = try namespacePrefix(xml)
 
         var doc = xml
@@ -165,8 +214,8 @@ public enum XLSXPatcher {
             rows.append((n - 1, m.range))
         }
 
-        var byRow = Dictionary(grouping: keys, by: { $0 / 16384 })
-        for r in heightRows where byRow[r] == nil { byRow[r] = [] }
+        var byRow = Dictionary(grouping: keys.union(formatted).union(recalculated), by: { $0 / 16384 })
+        for r in heightRows.union(visibility) where byRow[r] == nil { byRow[r] = [] }
         // Patch from the bottom up so earlier ranges stay valid; keep a fixed tail anchor so
         // multiple rows appended past the end stay in ascending OOXML `r` order.
         var mutable = NSMutableString(string: doc)
@@ -174,18 +223,31 @@ public enum XLSXPatcher {
         for (r, rowKeys) in byRow.sorted(by: { $0.key > $1.key }) {
             let cols = rowKeys.map { $0 % 16384 }.sorted()
             let height = heightRows.contains(r) ? sheet.rowHeights[r] : nil
-            if let existing = rows.first(where: { $0.num == r }) {
+            var lo = 0, hi = rows.count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if rows[mid].num < r { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < rows.count, rows[lo].num == r {
+                let existing = rows[lo]
                 let rowXML = mutable.substring(with: existing.range)
-                var newRow = try patchRow(rowXML, sheet: sheet, row: r, cols: cols, prefix: prefix)
+                var newRow = try patchRow(
+                    rowXML, sheet: sheet, row: r, cols: cols, prefix: prefix, content: keys, formatted: formatted, recalculated: recalculated)
                 if heightRows.contains(r) { newRow = setRowHeight(newRow, height) }
+                if visibility.contains(r), let end = newRow.firstIndex(of: ">") {
+                    var open = String(newRow[..<end]).replacingOccurrences(of: #"\shidden="[^"]*""#, with: "", options: .regularExpression)
+                    if sheet.hiddenRows.contains(r) { open += " hidden=\"1\"" }
+                    newRow = open + newRow[end...]
+                }
                 mutable.replaceCharacters(in: existing.range, with: newRow)
             } else {
                 let cells = cols.compactMap { cellXML(sheet, r, $0, prefix: prefix, style: sheet.styleIDs[Sheet.key(r, $0)].map(String.init)) }.joined()
-                guard !cells.isEmpty || height != nil else { continue }
+                let hidden = visibility.contains(r) && sheet.hiddenRows.contains(r) ? " hidden=\"1\"" : ""
+                guard !cells.isEmpty || height != nil || !hidden.isEmpty else { continue }
                 let ht = height.map { " ht=\"\(fmtNum($0))\" customHeight=\"1\"" } ?? ""
-                let newRow = "<\(prefix)row r=\"\(r + 1)\"\(ht)>\(cells)</\(prefix)row>"
-                if let next = rows.filter({ $0.num > r }).min(by: { $0.num < $1.num }) {
-                    mutable.insert(newRow, at: next.range.location)
+                let newRow = "<\(prefix)row r=\"\(r + 1)\"\(ht)\(hidden)>\(cells)</\(prefix)row>"
+                if lo < rows.count {
+                    mutable.insert(newRow, at: rows[lo].range.location)
                 } else {
                     let pos = tailAnchor ?? mutable.range(of: "</\(prefix)sheetData>").location
                     mutable.insert(newRow, at: pos)
@@ -213,53 +275,74 @@ public enum XLSXPatcher {
         return open + (selfClosing ? "/" : "") + rest
     }
 
-    static func patchRow(_ rowXML: String, sheet: Sheet, row r: Int, cols: [Int], prefix: String) throws -> String {
+    static func patchRow(
+        _ rowXML: String, sheet: Sheet, row r: Int, cols: [Int], prefix: String, content: Set<Int>, formatted: Set<Int>, recalculated: Set<Int>
+    ) throws -> String {
         var row = rowXML
-        if row.hasSuffix("/>") {
-            // <row r="3" …/> → <row r="3" …></row>
-            row = String(row.dropLast(2)) + "></\(prefix)row>"
-        }
+        if row.hasSuffix("/>") { row = String(row.dropLast(2)) + "></\(prefix)row>" }
+        let ns = row as NSString
         let cellRE = try cellRegex(prefix: prefix)
-        for c in cols.reversed() {
-            let ns = row as NSString
-            var cells: [(col: Int, range: NSRange, style: String?)] = []
-            var implicitCol = -1
-            for m in cellRE.matches(in: row, range: NSRange(location: 0, length: ns.length)) {
-                let attrs = ns.substring(with: m.range(at: 1))
-                let ans = attrs as NSString
-                var col = implicitCol + 1
-                if let rm = cellRefAttrRE?.firstMatch(in: attrs, range: NSRange(location: 0, length: ans.length)) {
-                    col = Sheet.columnIndex(ans.substring(with: rm.range(at: 1))) ?? col
-                }
-                implicitCol = col
-                let style = cellStyleAttrRE?.firstMatch(in: attrs, range: NSRange(location: 0, length: ans.length)).map { ans.substring(with: $0.range(at: 1)) }
-                cells.append((col, m.range, style))
+        var result = "", cursor = 0, implicit = 0
+        var pending = cols[...]
+        func appendNew(before col: Int) {
+            while let c = pending.first, c < col {
+                pending = pending.dropFirst()
+                result += cellXML(sheet, r, c, prefix: prefix, style: sheet.styleIDs[Sheet.key(r, c)].map(String.init)) ?? ""
             }
-            let mrow = NSMutableString(string: row)
-            if let hit = cells.first(where: { $0.col == c }) {
-                let xml = cellXML(sheet, r, c, prefix: prefix, style: hit.style) ?? ""
-                mrow.replaceCharacters(in: hit.range, with: xml)
-            } else if let xml = cellXML(sheet, r, c, prefix: prefix, style: sheet.styleIDs[Sheet.key(r, c)].map(String.init)) {
-                if let next = cells.first(where: { $0.col > c }) {
-                    mrow.insert(xml, at: next.range.location)
-                } else {
-                    let end = mrow.range(of: "</\(prefix)row>", options: .backwards)
-                    mrow.insert(xml, at: end.location)
-                }
-            }
-            row = mrow as String
         }
-        // Spans become stale when cells are added; they are optional, so drop them.
-        row = row.replacingOccurrences(of: #" spans="[^"]*""#, with: "", options: .regularExpression)
-        return row
+        for m in cellRE.matches(in: row, range: NSRange(location: 0, length: ns.length)) {
+            let attrs = ns.substring(with: m.range(at: 1)) as NSString
+            let range = NSRange(location: 0, length: attrs.length)
+            let c =
+                cellRefAttrRE?.firstMatch(in: attrs as String, range: range).flatMap { Sheet.columnIndex(attrs.substring(with: $0.range(at: 1))) } ?? implicit
+            implicit = c + 1
+            guard let first = pending.first else { break }
+            if c < first { continue }
+            result += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+            appendNew(before: c)
+            cursor = m.range.location
+            guard pending.first == c else { continue }
+            pending = pending.dropFirst()
+            let key = Sheet.key(r, c)
+            let oldStyle = cellStyleAttrRE?.firstMatch(in: attrs as String, range: range).map { attrs.substring(with: $0.range(at: 1)) }
+            let style = formatted.contains(key) ? sheet.styleIDs[key].map(String.init) : oldStyle
+            if content.contains(key) {
+                result += cellXML(sheet, r, c, prefix: prefix, style: style) ?? ""
+            } else {
+                // Shared formulas, inline rich text, metadata and extension nodes stay verbatim.
+                var attributes = attrs as String
+                if formatted.contains(key) {
+                    attributes = attributes.replacingOccurrences(of: #"\ss="\d+""#, with: "", options: .regularExpression)
+                    if let style { attributes += " s=\"\(style)\"" }
+                }
+                var body = ns.substring(with: m.range(at: 2))
+                if recalculated.contains(key), sheet.formulas[key] != nil {
+                    updateFormulaCache(sheet.cell(r, c), prefix: prefix, attributes: &attributes, body: &body)
+                }
+                result += "<\(prefix)c" + attributes + body
+            }
+            cursor = NSMaxRange(m.range)
+        }
+        let end = ns.range(of: "</\(prefix)row>", options: .backwards).location
+        result += ns.substring(with: NSRange(location: cursor, length: end - cursor))
+        appendNew(before: Int.max)
+        result += ns.substring(from: end)
+        return result.replacingOccurrences(of: #" spans="[^"]*""#, with: "", options: .regularExpression)
     }
 
     /// Grows <dimension ref="A1:F7"/> to cover newly written cells.
     static func fixDimension(_ xml: String, sheet: Sheet, prefix: String) -> String {
-        let maxRow = max(1, sheet.rows.count)
-        let maxCol = max(1, sheet.columnCount)
+        guard let dimension = xml.range(of: #"<\#(prefix)dimension\b[^>]*"#, options: .regularExpression) else { return xml }
+        let tag = String(xml[dimension])
+        guard let attribute = tag.range(of: #"\bref="[^"]*""#, options: .regularExpression) else { return xml }
+        let original = String(tag[attribute].dropFirst(5).dropLast())
+        let endpoints = original.split(separator: ":").compactMap { SheetXMLParser.parseRef(String($0)) }
+        let last = endpoints.last ?? (0, 0)
+        // Templates can declare a used range beyond the materialised data. A local edit may
+        // extend that range but must not shrink it past styled blank cells.
+        let maxRow = max(1, sheet.rows.count, last.0 + 1), maxCol = max(1, sheet.columnCount, last.1 + 1)
         let ref = "A1:\(Sheet.columnName(maxCol - 1))\(maxRow)"
-        return xml.replacingOccurrences(of: #"<\#(prefix)dimension ref="[^"]*""#, with: "<\(prefix)dimension ref=\"\(ref)\"", options: .regularExpression)
+        return xml.replacingCharacters(in: dimension, with: tag.replacingCharacters(in: attribute, with: "ref=\"\(ref)\""))
     }
 
     static func forceFullCalc(_ w: String) -> String {
@@ -268,7 +351,9 @@ public enum XLSXPatcher {
             if tag.contains("fullCalcOnLoad") {
                 tag = tag.replacingOccurrences(of: #"fullCalcOnLoad="[^"]*""#, with: "fullCalcOnLoad=\"1\"", options: .regularExpression)
             } else {
-                tag += " fullCalcOnLoad=\"1\""
+                let closed = tag.hasSuffix("/")
+                if closed { tag.removeLast() }
+                tag += " fullCalcOnLoad=\"1\"" + (closed ? "/" : "")
             }
             return w.replacingCharacters(in: r, with: tag)
         }
@@ -373,6 +458,7 @@ public enum XLSXWriter {
                 + "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd\"/></numFmts><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/></cellXfs></styleSheet>"
         )
         let tmp = AtomicWrite.tempNear(dest, ext: "xlsx")
+        defer { try? FileManager.default.removeItem(at: tmp) }
         try Zip.pack(directory: work, to: tmp)
         _ = try SpreadsheetReader.readXLSX(url: tmp)
         try AtomicWrite.replace(dest, with: tmp)
@@ -389,7 +475,7 @@ public enum CSVWriter {
             row.map { v -> String in
                 var s: String
                 switch v {
-                case .number(let x): s = CellValue.format(x)
+                case .number: s = v.editText
                 case .date(let x): s = CellValue.formatDate(x)
                 default: s = v.display
                 }

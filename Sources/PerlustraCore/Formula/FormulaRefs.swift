@@ -312,10 +312,16 @@ extension Workbook {
         s.formulas = remap(s.formulas)
         s.styleIDs = remap(s.styleIDs)
         if rowOp {
+            s.rowStyleIDs = remapIndex(s.rowStyleIDs)
             s.rowHeights = remapIndex(s.rowHeights)
             s.customHeightRows = Set(s.customHeightRows.compactMap(op.map))
             s.hiddenRows = Set(s.hiddenRows.compactMap(op.map))
         } else {
+            let previousStyles = s.columnStyleIDs
+            s.columnStyleIDs = remapIndex(previousStyles)
+            if case .insertColumns(let at, let n) = op, let id = previousStyles[at - 1] {
+                for c in at..<(at + n) where c <= FormulaRefs.maxCol { s.columnStyleIDs[c] = id }
+            }
             s.columnWidths = remapIndex(s.columnWidths)
             s.hiddenColumns = Set(s.hiddenColumns.compactMap(op.map))
         }

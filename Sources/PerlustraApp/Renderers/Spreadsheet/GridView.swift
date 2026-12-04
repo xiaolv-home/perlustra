@@ -8,6 +8,7 @@ protocol GridViewOwner: AnyObject {
     /// Paints rows × column positions into the current context, in grid coordinates.
     func gridPaint(rows: Range<Int>, colIndices: Range<Int>, dirty: NSRect)
     func gridSelect(_ rects: [GridRect], active: GridPoint, anchor: GridPoint)
+    func gridSelectionTrackingEnded()
     func gridSelection() -> (rects: [GridRect], active: GridPoint, anchor: GridPoint)
     func gridMenu(at point: GridPoint?) -> NSMenu?
     func gridColumnMenu(column: Int) -> NSMenu?
@@ -20,10 +21,12 @@ protocol GridViewOwner: AnyObject {
     func gridResizeColumn(_ col: Int, width: CGFloat, done: Bool)
     func gridResizeRow(_ row: Int, height: CGFloat, done: Bool)
     func gridAutoFitColumn(_ col: Int)
+    func gridShortcut(_ key: String, modifiers: NSEvent.ModifierFlags) -> Bool
+    func gridCut()
     func gridCopy()
     func gridBeginEdit(_ p: GridPoint, typed: String?)
     func gridClearSelection()
-    func gridPaste(_ text: String)
+    func gridPasteFromClipboard(_ mode: GridPasteMode)
     func gridMagnify(_ factor: CGFloat, done: Bool)
     /// The merged area containing a cell, if any (keyboard moves step over it).
     func gridMergeArea(row: Int, col: Int) -> GridRect?
@@ -49,6 +52,11 @@ final class GridView: NSView {
     let corner = GridCorner()
     static let headerHeight: CGFloat = 22
     private(set) var gutterWidth: CGFloat = 40
+    private(set) var isTrackingSelection = false
+    private let editorViewport = NSView()
+    private weak var cellEditor: CellEditor?
+    private var editingArea = NSRect.zero
+    private var editingFrozenRow = false
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -71,6 +79,7 @@ final class GridView: NSView {
         clipsToBounds = true
         for v in [scroll, frozen, frozenGutter, gutter, header, corner] as [NSView] { v.clipsToBounds = true; addSubview(v) }
         body.clipsToBounds = true
+        editorViewport.clipsToBounds = true
         for p in [body, frozen] { p.grid = self }
         for g in [gutter, frozenGutter] { g.grid = self }
         header.grid = self
@@ -113,6 +122,7 @@ final class GridView: NSView {
         frozenGutter.isHidden = fh == 0
         gutter.frame = NSRect(x: 0, y: h + fh, width: gw, height: max(0, H - h - fh))
         scroll.frame = NSRect(x: gw, y: h + fh, width: max(0, w - gw), height: max(0, H - h - fh))
+        positionEditor()
     }
 
     func redrawAll() {
@@ -132,6 +142,7 @@ final class GridView: NSView {
 
     @objc private func scrolled() {
         endHover()
+        positionEditor()
         header.needsDisplay = true
         gutter.needsDisplay = true
         if layoutInfo.frozenRows > 0 { frozen.needsDisplay = true }
@@ -164,12 +175,48 @@ final class GridView: NSView {
         return GridPoint(row: L.row(at: g.y), col: L.cols[L.colIndex(at: g.x)])
     }
 
-    /// The view and local rectangle where an in-place editor for a cell goes.
+    /// The pane and pane-relative cell bounds, used to anchor hover and full-text previews.
     func editorHost(row: Int, col: Int) -> (NSView, NSRect)? {
         let L = layoutInfo
         guard let r = L.rect(row: row, col: col) else { return nil }
         if row < L.frozenRows { return (frozen, r.offsetBy(dx: -scrollOffset.x, dy: 0)) }
         return (body, r.offsetBy(dx: 0, dy: -L.frozenHeight))
+    }
+
+    func showEditor(_ editor: CellEditor, in area: NSRect, row: Int) {
+        endHover()
+        editingArea = area
+        editingFrozenRow = row < layoutInfo.frozenRows
+        cellEditor = editor
+        addSubview(editorViewport, positioned: .above, relativeTo: nil)
+        editorViewport.addSubview(editor)
+        positionEditor()
+    }
+
+    func hideEditor() {
+        let editor = cellEditor
+        cellEditor = nil
+        editor?.removeFromSuperview()
+        editorViewport.removeFromSuperview()
+    }
+
+    private func positionEditor() {
+        guard let editor = cellEditor else { return }
+        let bodyViewport = convert(scroll.contentView.bounds, from: scroll.contentView)
+        let viewport = NSRect(
+            x: gutterWidth, y: Self.headerHeight, width: bodyViewport.width, height: bodyViewport.maxY - Self.headerHeight)
+        let area = editingArea.offsetBy(
+            dx: gutterWidth - scrollOffset.x, dy: Self.headerHeight - (editingFrozenRow ? 0 : scrollOffset.y))
+        // At the top, a merge can span both panes. Once scrolled, the frozen part stays
+        // in place and the visible body belongs to different rows.
+        let pane = editingFrozenRow ? (scrollOffset.y == 0 ? viewport : frozen.frame.intersection(viewport)) : bodyViewport
+        let visible = area.intersection(pane)
+        if visible.isEmpty {
+            editor.finish(commit: true)
+        } else {
+            editorViewport.frame = visible
+            editor.frame = convert(area, to: editorViewport)
+        }
     }
 
     // MARK: Hover
@@ -249,8 +296,6 @@ final class GridView: NSView {
 
     // MARK: Mouse
 
-    enum TrackMode { case cells, rows, cols }
-
     func paneMouseDown(_ e: NSEvent) {
         window?.makeFirstResponder(self)
         guard let owner, let p = cell(at: gridLocation(e.locationInWindow)) else { return }
@@ -259,16 +304,17 @@ final class GridView: NSView {
             if owner.gridEditable { owner.gridBeginEdit(p, typed: nil) } else { owner.gridShowFullText(p) }
             return
         }
-        var (rects, _, anchor) = owner.gridSelection()
-        if e.modifierFlags.contains(.shift) {
-            owner.gridSelect([GridRect(anchor, p)], active: p, anchor: anchor)
-        } else if e.modifierFlags.contains(.command) {
-            rects.append(GridRect(p, p))
-            owner.gridSelect(rects, active: p, anchor: p)
-        } else {
-            owner.gridSelect([GridRect(p, p)], active: p, anchor: p)
+        track(.cells, from: e) {
+            var (rects, _, anchor) = owner.gridSelection()
+            if e.modifierFlags.contains(.shift) {
+                owner.gridSelect([GridRect(anchor, p)], active: p, anchor: anchor)
+            } else if e.modifierFlags.contains(.command) {
+                rects.append(GridRect(p, p))
+                owner.gridSelect(rects, active: p, anchor: p)
+            } else {
+                owner.gridSelect([GridRect(p, p)], active: p, anchor: p)
+            }
         }
-        track(.cells, from: e)
     }
 
     func selectRows(from e: NSEvent, row: Int) {
@@ -279,30 +325,42 @@ final class GridView: NSView {
         var (rects, _, anchor) = owner.gridSelection()
         let a = GridPoint(row: row, col: first), b = GridPoint(row: row, col: last)
         if e.modifierFlags.contains(.shift) {
-            rects = [GridRect(GridPoint(row: anchor.row, col: first), b)]
+            rects = [GridRect(GridPoint(row: anchor.row, col: first), b, kind: .rows)]
         } else if e.modifierFlags.contains(.command) {
-            rects.append(GridRect(a, b)); anchor = a
+            rects.append(GridRect(a, b, kind: .rows)); anchor = a
         } else {
-            rects = [GridRect(a, b)]; anchor = a
+            rects = [GridRect(a, b, kind: .rows)]; anchor = a
         }
-        owner.gridSelect(rects, active: a, anchor: anchor)
-        track(.rows, from: e)
+        track(.rows, from: e) { owner.gridSelect(rects, active: a, anchor: anchor) }
     }
 
     func selectColumns(from e: NSEvent, col: Int) {
         guard let owner else { return }
         window?.makeFirstResponder(self)
-        owner.gridHeaderClicked(column: col, extend: e.modifierFlags.contains(.shift))
-        track(.cols, from: e)
+        track(.columns, from: e) {
+            if e.modifierFlags.contains(.command), !e.modifierFlags.contains(.shift), layoutInfo.rowCount > 0 {
+                let top = GridPoint(row: 0, col: col)
+                let column = GridRect(top, GridPoint(row: layoutInfo.rowCount - 1, col: col), kind: .columns)
+                owner.gridSelect(owner.gridSelection().rects + [column], active: top, anchor: top)
+            } else {
+                owner.gridHeaderClicked(column: col, extend: e.modifierFlags.contains(.shift))
+            }
+        }
     }
 
     /// Classic tracking loop: keeps extending the selection and auto-scrolling even while the
     /// pointer rests outside the grid (periodic events), until the button is released.
-    private func track(_ mode: TrackMode, from start: NSEvent) {
-        guard let window else { return }
+    private func track(_ mode: GridRect.Kind, from start: NSEvent, select: () -> Void) {
+        guard let window else { select(); return }
+        isTrackingSelection = true
+        select()
         var loc = start.locationInWindow
         NSEvent.startPeriodicEvents(afterDelay: 0.15, withPeriod: 0.05)
-        defer { NSEvent.stopPeriodicEvents() }
+        defer {
+            NSEvent.stopPeriodicEvents()
+            isTrackingSelection = false
+            owner?.gridSelectionTrackingEnded()
+        }
         while let ev = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp, .periodic]) {
             if ev.type == .leftMouseUp { break }
             if ev.type == .leftMouseDragged { loc = ev.locationInWindow }
@@ -323,10 +381,10 @@ final class GridView: NSView {
             case .cells:
                 rect = GridRect(anchor, p); active = p
             case .rows:
-                rect = GridRect(GridPoint(row: anchor.row, col: L.cols.first ?? 0), GridPoint(row: p.row, col: L.cols.last ?? 0))
+                rect = GridRect(GridPoint(row: anchor.row, col: L.cols.first ?? 0), GridPoint(row: p.row, col: L.cols.last ?? 0), kind: .rows)
                 active = GridPoint(row: p.row, col: L.cols.first ?? 0)
-            case .cols:
-                rect = GridRect(GridPoint(row: 0, col: anchor.col), GridPoint(row: max(0, L.rowCount - 1), col: p.col))
+            case .columns:
+                rect = GridRect(GridPoint(row: 0, col: anchor.col), GridPoint(row: max(0, L.rowCount - 1), col: p.col), kind: .columns)
                 active = GridPoint(row: 0, col: p.col)
             }
             if rects.isEmpty { rects = [rect] } else if rects[rects.count - 1] == rect { continue } else { rects[rects.count - 1] = rect }
@@ -372,7 +430,7 @@ final class GridView: NSView {
         guard let owner else { super.keyDown(with: e); return }
         let L = layoutInfo
         guard L.rowCount > 0, !L.cols.isEmpty else { super.keyDown(with: e); return }
-        var (rects, active, anchor) = owner.gridSelection()
+        let (rects, active, anchor) = owner.gridSelection()
         let shift = e.modifierFlags.contains(.shift)
         let cmd = e.modifierFlags.contains(.command)
         var dr = 0, dc = 0
@@ -422,8 +480,16 @@ final class GridView: NSView {
         let next = GridPoint(row: row, col: L.cols[p])
         // Shift extends with arrows; Shift-Tab and Shift-Return just move back.
         if shift && ![48, 36, 76, 120].contains(e.keyCode) {
-            rects = [GridRect(anchor, next)]
-            owner.gridSelect(rects, active: next, anchor: anchor)
+            let range: GridRect
+            switch rects.last?.kind {
+            case .columns? where dc != 0:
+                range = GridRect(GridPoint(row: 0, col: anchor.col), GridPoint(row: L.rowCount - 1, col: next.col), kind: .columns)
+            case .rows? where dr != 0:
+                range = GridRect(GridPoint(row: anchor.row, col: L.cols.first!), GridPoint(row: next.row, col: L.cols.last!), kind: .rows)
+            default:
+                range = GridRect(anchor, next)
+            }
+            owner.gridSelect([range], active: next, anchor: anchor)
         } else {
             owner.gridSelect([GridRect(next, next)], active: next, anchor: next)
         }
@@ -439,10 +505,19 @@ final class GridView: NSView {
             active: active, anchor: GridPoint(row: 0, col: first))
     }
 
-    @objc func copy(_ sender: Any?) { owner?.gridCopy() }
-    @objc func paste(_ sender: Any?) {
-        if let t = NSPasteboard.general.string(forType: .string) { owner?.gridPaste(t) }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if window?.firstResponder === self, modifiers.contains(.command),
+            let key = event.charactersIgnoringModifiers?.lowercased(), owner?.gridShortcut(key, modifiers: modifiers) == true
+        {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
+
+    @objc func cut(_ sender: Any?) { owner?.gridCut() }
+    @objc func copy(_ sender: Any?) { owner?.gridCopy() }
+    @objc func paste(_ sender: Any?) { owner?.gridPasteFromClipboard(.all) }
     @objc func delete(_ sender: Any?) { owner?.gridClearSelection() }
 }
 

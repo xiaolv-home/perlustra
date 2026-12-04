@@ -57,11 +57,6 @@ struct SettingsView: View {
                     Text(String(format: "%.1f MB", settings.highlightLimitMB)).font(Theme.mono(11)).frame(width: 56, alignment: .trailing)
                 }
                 Toggle("图片默认以 1:1 原始像素显示", isOn: $settings.imageStartsActualSize)
-                Picker("Excel 等表格默认打开", selection: $settings.spreadsheetOpensOriginal) {
-                    Text("表格（可选择、求和、计算）").tag(false)
-                    Text("原样（系统预览，只看不算）").tag(true)
-                }
-                Toggle("允许编辑表格（改单元格、插删行列、保存）", isOn: $settings.spreadsheetEditing)
                 Toggle("Markdown 改动后自动保存", isOn: $settings.markdownAutosave)
                 Toggle("本地网页运行脚本（离线阅读器、导出的报表等；始终断网，只能读本网页所在文件夹）", isOn: $settings.webPagesRunScripts)
             }

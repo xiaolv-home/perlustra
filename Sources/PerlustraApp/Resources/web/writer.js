@@ -52,6 +52,8 @@
   }
 
   function create(markdown, m, outline) {
+    isComposing = false;
+    clearCompositionKey();
     if (editor) editor.destroy();
     mode = m;
     editor = new Vditor("vditor", {
@@ -604,11 +606,58 @@
     return !!el && !sel.isCollapsed && !sel.toString().includes("\n") && !el.closest('[data-type="code-block"], code');
   }
 
+  let isComposing = false, compositionEndTimer = null, confirmingWithReturn = false;
+  const inEditor = (e) => e.target instanceof Node && area()?.contains(e.target);
+
+  function clearCompositionKey() {
+    clearTimeout(compositionEndTimer);
+    compositionEndTimer = null;
+    confirmingWithReturn = false;
+  }
+
+  window.addEventListener("compositionstart", (e) => {
+    if (!inEditor(e)) return;
+    clearCompositionKey();
+    isComposing = true;
+  }, true);
+  window.addEventListener("compositionend", (e) => {
+    if (!inEditor(e)) return;
+    isComposing = false;
+    // WebKit can end composition just before dispatching the confirming Return.
+    clearTimeout(compositionEndTimer);
+    compositionEndTimer = setTimeout(() => { compositionEndTimer = null; }, 0);
+  }, true);
+  window.addEventListener("keyup", clearCompositionKey, true);
+  window.addEventListener("pointerdown", clearCompositionKey, true);
+  window.addEventListener("blur", (e) => {
+    if (e.target !== window && e.target !== area()) return;
+    isComposing = false;
+    clearCompositionKey();
+  }, true);
+  window.addEventListener("beforeinput", (e) => {
+    // Keep native candidate insertion while rejecting a newline from the same press.
+    if (confirmingWithReturn && inEditor(e) && (e.inputType === "insertParagraph" || e.inputType === "insertLineBreak")) {
+      e.preventDefault();
+    }
+  }, true);
+
   // Typora's shortcuts, caught before Vditor sees the keystroke. Vditor's own shortcuts that
   // clash with the app (⌘O open, ⌘J AI, ⌘L rotate…) are passed on to the app's menus.
   window.addEventListener("keydown", (e) => {
     if (e.perlustraSynthetic || !editor) return;
     const cmd = e.metaKey, alt = e.altKey, shift = e.shiftKey, ctrl = e.ctrlKey, code = e.code;
+    const isReturn = e.key === "Enter" || code === "Enter" || code === "NumpadEnter";
+    const imeKey = inEditor(e) && (isComposing || e.isComposing || e.keyCode === 229 || (isReturn && compositionEndTimer !== null));
+    clearCompositionKey();
+    if (imeKey) {
+      // Vditor inserts newlines itself in code blocks and lists, so keep the IME's
+      // Return out of its handler without cancelling the system's candidate commit.
+      if (isReturn) {
+        confirmingWithReturn = true;
+        e.stopImmediatePropagation();
+      }
+      return;
+    }
     const run = (name) => { e.preventDefault(); e.stopImmediatePropagation(); commands[name](); };
     if (cmd && !alt && !ctrl && !shift) {
       const digit = /^Digit([0-6])$/.exec(code);
@@ -630,15 +679,15 @@
       post({ type: "toggleMode", name: code === "F8" ? "focus" : "typewriter" });
       return;
     }
-    if (code === "Tab" && !cmd && !ctrl && !alt && !e.isComposing && stepToBlank(shift)) {
+    if (code === "Tab" && !cmd && !ctrl && !alt && stepToBlank(shift)) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
     }
-    if (code === "Enter" && !cmd && !ctrl && !alt && !shift && !e.isComposing) indentAfterEnter();
+    if (isReturn && !cmd && !ctrl && !alt && !shift) indentAfterEnter();
     // Typing a mark over selected text puts it around the text (Typora's auto-pairing).
     const pair = PAIRS[e.key];
-    if (pair && !cmd && !ctrl && !alt && !e.isComposing && wrapsSelection()) {
+    if (pair && !cmd && !ctrl && !alt && wrapsSelection()) {
       e.preventDefault();
       e.stopImmediatePropagation();
       wrap(pair[0], pair[1]);

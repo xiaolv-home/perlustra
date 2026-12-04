@@ -15,10 +15,12 @@ final class WorkbookParser: NSObject, XMLParserDelegate {
     var sheets: [Entry] = []
     /// Index into every sheet of the file, hidden ones included.
     var activeTab = 0
+    var structureLocked = false
     static func parsed(_ d: Data) -> WorkbookParser {
         let p = WorkbookParser(); let x = XMLParser(data: d); x.delegate = p; x.parse(); return p
     }
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String: String] = [:]) {
+        if name == "workbookProtection" { structureLocked = ["1", "true"].contains(a["lockStructure"] ?? "") }
         if name == "workbookView", let n = a["activeTab"].flatMap(Int.init) { activeTab = n; return }
         guard name == "sheet" else { return }
         let rid = a["r:id"] ?? a.first(where: { $0.key.hasSuffix(":id") })?.value ?? ""
@@ -139,7 +141,7 @@ final class ThemeParser: NSObject, XMLParserDelegate {
 
 /// Resolves styles.xml into one CellStyle per cellXfs entry.
 final class StylesParser: NSObject, XMLParserDelegate {
-    struct Font { var color: RGBA?; var bold = false, italic = false, underline = false, strike = false; var size: Double? }
+    struct Font { var name: String?; var color: RGBA?; var bold = false, italic = false, underline = false, strike = false; var size: Double? }
     let theme: [RGBA]
     var numFmts: [Int: String] = [:]
     var fonts: [Font] = []
@@ -184,10 +186,10 @@ final class StylesParser: NSObject, XMLParserDelegate {
         } else if let t = a["theme"].flatMap(Int.init) {
             // Theme indices swap dark/light: 0=lt1, 1=dk1, 2=lt2, 3=dk2.
             let map = [1, 0, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11]
-            if t < map.count { c = theme[map[t]] }
+            if map.indices.contains(t), theme.indices.contains(map[t]) { c = theme[map[t]] }
         } else if let i = a["indexed"].flatMap(Int.init) {
             let palette = indexedOverride.isEmpty ? RGBA.indexed : indexedOverride
-            if i < palette.count { c = palette[i] } else if i == 64 { c = nil }  // 64 = system foreground
+            if palette.indices.contains(i) { c = palette[i] } else if i == 64 { c = nil }  // 64 = system foreground
         } else if a["auto"] == "1" {
             c = nil
         }
@@ -202,6 +204,7 @@ final class StylesParser: NSObject, XMLParserDelegate {
         case "rgbColor": if section == "colors", let v = a["rgb"].flatMap(RGBA.init(hex:)) { indexedOverride.append(v) }
         case "cellXfs": inCellXfs = true; section = name
         case "font": if section == "fonts" { font = Font() }
+        case "name": if font != nil { font?.name = a["val"] }
         case "b": if font != nil { font?.bold = a["val"] != "0" && a["val"] != "false" }
         case "i": if font != nil { font?.italic = a["val"] != "0" && a["val"] != "false" }
         case "u": if font != nil { font?.underline = a["val"] != "none" }
@@ -229,13 +232,13 @@ final class StylesParser: NSObject, XMLParserDelegate {
             var st = CellStyle()
             let nf = a["numFmtId"].flatMap(Int.init) ?? 0
             if nf != 0 { st.numberFormat = numFmts[nf] ?? NumberFormat.builtin[nf] }
-            if let f = a["fontId"].flatMap(Int.init), f < fonts.count, f != 0 || fonts[0].color != nil {
+            if let f = a["fontId"].flatMap(Int.init), fonts.indices.contains(f) {
                 let fo = fonts[f]
                 st.fontColor = fo.color; st.bold = fo.bold; st.italic = fo.italic; st.underline = fo.underline; st.strike = fo.strike
-                st.fontSize = fo.size
+                st.fontSize = fo.size; st.fontName = fo.name
             }
-            if let f = a["fillId"].flatMap(Int.init), f < fills.count { st.fill = fills[f] }
-            if let b = a["borderId"].flatMap(Int.init), b < borders.count { st.borders = borders[b].0; st.borderColor = borders[b].1 }
+            if let f = a["fillId"].flatMap(Int.init), fills.indices.contains(f) { st.fill = fills[f] }
+            if let b = a["borderId"].flatMap(Int.init), borders.indices.contains(b) { st.borders = borders[b].0; st.borderColor = borders[b].1 }
             xf = st
         case "alignment":
             guard xf != nil else { return }
@@ -248,6 +251,7 @@ final class StylesParser: NSObject, XMLParserDelegate {
             default: break
             }
             switch a["vertical"] {
+            case "bottom": xf?.vAlign = .bottom
             case "top": xf?.vAlign = .top;
             case "center": xf?.vAlign = .center;
             default: break

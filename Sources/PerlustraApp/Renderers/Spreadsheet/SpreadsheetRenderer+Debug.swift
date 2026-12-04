@@ -44,15 +44,15 @@ import PerlustraCore
         /// `--cmd sheet:<verb>:<args>`; prints the resulting status line.
         func debugRun(verb: String, arg: String, window: NSWindow) async {
             let r = self
-            while workbookTask != nil { await pause(0.05) }
             // Each scripted step is its own undo step, as separate user actions would be.
             let um = window.undoManager
             let grouped = [
                 "sort", "filter", "gt", "clear", "startrow", "startsort", "insrows", "inscols", "delrows", "delcols", "edit", "resizecol", "resizerow", "merge",
-                "mergeforce", "unmerge",
+                "mergeforce", "unmerge", "bold", "filldown", "newworksheet",
             ].contains(verb)
+            let groupsByEvent = um?.groupsByEvent ?? true
             if grouped { um?.groupsByEvent = false; um?.beginUndoGrouping() }
-            defer { if grouped { um?.endUndoGrouping() } }
+            defer { if grouped { um?.endUndoGrouping(); um?.groupsByEvent = groupsByEvent } }
             switch verb {
             case "col": r.gridHeaderClicked(column: Int(arg) ?? 0, extend: false)
             case "filter":
@@ -106,7 +106,7 @@ import PerlustraCore
                     })
             case "formula", "calc": r.calcText = arg; r.calculate(); await pause(0.8); print("SHEET result", r.resultText)
             case "fill": r.calcText = arg; r.fillComputedColumn(); await pause(1.5)
-            case "search": r.searchText = arg; r.runSearch(); print("SHEET search", r.searchInfo, r.address)
+            case "search": r.searchText = arg; r.runSearch(); await r.searchTask?.value; print("SHEET search", r.searchInfo, r.address)
             case "tab": r.switchSheet(Int(arg) ?? 0)
             case "hiddensheets": r.setShowHiddenSheets(arg == "on")
             case "tabs":
@@ -141,6 +141,9 @@ import PerlustraCore
                 if let e = ev(.leftMouseUp, path.last ?? start) { NSApp.postEvent(e, atStart: false) }
                 if let down = ev(.leftMouseDown, start) { w.sendEvent(down) }
                 print("SHEET \(verb) result", r.debugSelection)
+            case "bold": r.applyFormat(.bold(true))
+            case "filldown": r.fillSelection(down: true)
+            case "newworksheet": _ = r.addWorksheet(named: arg)
             case "edit":
                 let kv = arg.split(separator: "=", maxSplits: 1).map(String.init)
                 let rc = kv[0].split(separator: ",").compactMap { Int($0) }
@@ -167,7 +170,7 @@ import PerlustraCore
             case "inscols": r.insertColumns(right: arg == "right")
             case "delrows": r.deleteSelectedRows()
             case "delcols": r.deleteSelectedColumns()
-            case "enter": r.runSearch(backwards: arg == "back"); print("SHEET search", r.searchInfo, r.address)
+            case "enter": r.runSearch(backwards: arg == "back"); await r.searchTask?.value; print("SHEET search", r.searchInfo, r.address)
             case "resizecol", "resizerow":
                 // Drag a column's right edge / a row's bottom edge by N points through real events.
                 let w = window
@@ -216,7 +219,7 @@ import PerlustraCore
                 }
             case "merge": r.mergeSelection()
             case "mergeforce": if let m = r.selectedSheetRange { r.commitMerge(m) }
-            case "type": r.formulaText = arg
+            case "type": r.updateFormulaInput(arg)
             case "unmerge": r.unmergeSelection()
             case "qltree": print(debugOriginalTree())
             case "qljs": print("QLJS", await (originalView as? OriginalPreview)?.evaluate(arg) ?? "no preview")

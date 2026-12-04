@@ -57,9 +57,6 @@ final class AppSettings: ObservableObject {
     @Published var imageStartsActualSize: Bool { didSet { d.set(imageStartsActualSize, forKey: "imageStartsActualSize") } }
     @Published var highlightLimitMB: Double { didSet { d.set(highlightLimitMB, forKey: "highlightLimitMB") } }
     @Published var showHiddenSiblings: Bool { didSet { d.set(showHiddenSiblings, forKey: "showHiddenSiblings") } }
-    @Published var spreadsheetOpensOriginal: Bool { didSet { d.set(spreadsheetOpensOriginal, forKey: "spreadsheetOpensOriginal") } }
-    /// Tables are for looking and calculating; changing cells is opt-in.
-    @Published var spreadsheetEditing: Bool { didSet { d.set(spreadsheetEditing, forKey: "spreadsheetEditing") } }
     /// Local web pages (offline readers, exported reports) run their own scripts — confined to
     /// their folder, with every network request blocked.
     @Published var webPagesRunScripts: Bool { didSet { d.set(webPagesRunScripts, forKey: "webPagesRunScripts") } }
@@ -81,7 +78,7 @@ final class AppSettings: ObservableObject {
         d.register(defaults: [
             "singleWindow": true, "showSidebar": false, "iworkExport": true, "mpvPath": "",
             "preferMPV": false, "wrapText": true, "imageStartsActualSize": false,
-            "highlightLimitMB": 2.0, "showHiddenSiblings": false, "spreadsheetOpensOriginal": false, "spreadsheetEditing": false, "webPagesRunScripts": true,
+            "highlightLimitMB": 2.0, "showHiddenSiblings": false, "webPagesRunScripts": true,
             "markdownAutosave": false, "writerFocus": false, "writerTypewriter": false,
         ])
         singleWindow = d.bool(forKey: "singleWindow")
@@ -93,8 +90,6 @@ final class AppSettings: ObservableObject {
         imageStartsActualSize = d.bool(forKey: "imageStartsActualSize")
         highlightLimitMB = d.double(forKey: "highlightLimitMB")
         showHiddenSiblings = d.bool(forKey: "showHiddenSiblings")
-        spreadsheetOpensOriginal = d.bool(forKey: "spreadsheetOpensOriginal")
-        spreadsheetEditing = d.bool(forKey: "spreadsheetEditing")
         webPagesRunScripts = d.bool(forKey: "webPagesRunScripts")
         appearance = AppAppearance(rawValue: d.string(forKey: "appearance") ?? "") ?? .system
         markdownAutosave = d.bool(forKey: "markdownAutosave")

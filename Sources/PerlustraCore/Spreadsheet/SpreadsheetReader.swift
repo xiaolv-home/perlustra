@@ -118,6 +118,7 @@ public enum SpreadsheetReader {
         }
         guard !sheets.isEmpty else { throw SpreadsheetError(message: "工作簿中没有工作表") }
         var wb = Workbook(sheets: sheets, source: "Excel 工作簿")
+        wb.structureLocked = book.structureLocked
         wb.activeSheet = sheets.indices.contains(active) ? active : 0
         wb.styles = styles
         // Data bars and colour scales are drawn; other rules (cell value, formula, icons) are not.

@@ -176,7 +176,7 @@ extension XLSXPatcher {
     }
 
     /// Rewrites <cols>: widths move with inserted/deleted columns, and changed widths are set.
-    static func updateCols(_ xml: String, ops: [StructOp], widths: Set<Int>, sheet: Sheet, prefix: String) -> String {
+    static func updateCols(_ xml: String, ops: [StructOp], widths: Set<Int>, visibility: Set<Int> = [], sheet: Sheet, prefix: String) -> String {
         let p = NSRegularExpression.escapedPattern(for: prefix)
         let colsRE = regex("<\(p)cols\\b[^>]*?(/>|>(.*?)</\(p)cols>)")
         let colRE = regex("<\(p)col\\b([^>]*?)/?>")
@@ -215,6 +215,11 @@ extension XLSXPatcher {
             let w = sheet.columnWidths[c] ?? sheet.defaultColumnWidth ?? 8.43
             a = (a.isEmpty ? "" : a + " ") + "width=\"\(String(format: "%.2f", w))\" customWidth=\"1\""
             perCol[c] = a
+        }
+        for c in visibility {
+            let attrs = (" " + (perCol[c] ?? "")).replacingOccurrences(of: #"\shidden="[^"]*""#, with: "", options: .regularExpression)
+            let result = (attrs + (sheet.hiddenColumns.contains(c) ? " hidden=\"1\"" : "")).trimmingCharacters(in: .whitespaces)
+            perCol[c] = result.isEmpty ? nil : result
         }
         var out = ""
         var run: (lo: Int, hi: Int, attrs: String)?

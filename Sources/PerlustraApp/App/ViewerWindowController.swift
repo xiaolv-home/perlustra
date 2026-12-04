@@ -245,15 +245,27 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     // MARK: Window delegate
 
+    private var confirmingWindowClose = false
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // Ask about each tab with unsaved edits, one at a time.
-        guard let dirty = tabs.docs.first(where: { $0.renderer?.hasUnsavedChanges == true }) else { return true }
-        show(dirty)
-        dirty.confirmLeaving { [weak self] ok in
-            guard ok else { return }
-            dirty.close()
-            self?.window?.performClose(nil)
+        guard !confirmingWindowClose else { return false }
+        let pending = tabs.docs.filter { $0.renderer?.hasUnsavedChanges == true }
+        guard !pending.isEmpty else { return true }
+        confirmingWindowClose = true
+
+        func confirm(_ remaining: ArraySlice<ViewerModel>) {
+            guard let doc = remaining.first else {
+                confirmingWindowClose = false
+                sender.close()
+                return
+            }
+            show(doc)
+            doc.confirmLeaving { ok in
+                if ok { confirm(remaining.dropFirst()) } else { self.confirmingWindowClose = false }
+            }
         }
+
+        confirm(pending[...])
         return false
     }
 

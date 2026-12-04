@@ -115,12 +115,21 @@ struct ParquetTests {
     func interrupt() throws {
         let token = ParquetCancellation()
         let connection = try ParquetConnection(library: ParquetLibrary.shared.get(), path: fixture("sample-snappy").path, cancel: token)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { token.cancel() }
-        let start = Date()
+        // The test runner's shared queue can be occupied while DuckDB is executing synchronously.
+        let ready = DispatchSemaphore(value: 0)
+        let canceller = Thread {
+            ready.signal()
+            Thread.sleep(forTimeInterval: 0.1)
+            token.cancel()
+        }
+        canceller.qualityOfService = .userInitiated
+        canceller.start()
+        ready.wait()
+        let start = ContinuousClock.now
         #expect(throws: ParquetError.cancelled) {
             try connection.query("SELECT sum(a.i * b.i) FROM range(1000000) a(i), range(1000000) b(i)")
         }
-        #expect(Date().timeIntervalSince(start) < 2)
+        #expect(start.duration(to: .now) < .seconds(5))
     }
 
     @Test("读取组件不能打开其他文件或加载网络扩展")

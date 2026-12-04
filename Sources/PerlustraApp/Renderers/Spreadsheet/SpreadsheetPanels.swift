@@ -8,11 +8,14 @@ struct FormulaBar: View {
     @FocusState private var searchFocused: Bool
     @FocusState private var calcFocused: Bool
     @FocusState private var cellFocused: Bool
+    @FocusState private var addressFocused: Bool
+    @State private var addressInput = ""
     @State private var showFunctions = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             bar
+            if r.gridEditable { SpreadsheetEditBar(r: r) }
             if r.viewMode == 0, calcFocused || r.calcText.hasPrefix("="),
                 let ctx = FunctionCatalog.context(beforeCursor: r.normalizedCalc)
             {
@@ -39,17 +42,34 @@ struct FormulaBar: View {
     }
 
     @ViewBuilder private var tools: some View {
-        // Where you are and what is in the cell.
-        Text(r.address)
+        TextField("A1", text: $addressInput)
+            .textFieldStyle(.plain)
+            .multilineTextAlignment(.center)
             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-            .frame(minWidth: 52)
+            .frame(width: 76)
             .padding(.vertical, 4)
             .background(RoundedRectangle(cornerRadius: 3).strokeBorder(Color.primary.opacity(0.15)))
+            .accessibilityLabel("单元格地址")
+            .help("输入 A1 或 A1:D20，按回车定位")
+            .focused($addressFocused)
+            .onChange(of: r.address, initial: true) { _, address in
+                if !addressFocused { addressInput = address }
+            }
+            .onChange(of: addressFocused) { _, focused in
+                if !focused { addressInput = r.address }
+            }
+            .onSubmit {
+                if r.goToAddress(addressInput) {
+                    addressFocused = false
+                    addressInput = r.address
+                }
+            }
         Group {
-            if r.editingEnabled {
-                TextField("单元格内容，回车写入", text: $r.formulaText)
+            if r.gridEditable {
+                TextField("单元格内容，回车写入", text: Binding(get: { r.formulaText }, set: r.updateFormulaInput))
                     .textFieldStyle(.plain)
                     .focused($cellFocused)
+                    .disabled(!r.canEditActiveCell)
                     .onSubmit { r.commitFormulaBar() }
                 if r.formulaText.count > 24 {
                     Button {
@@ -178,7 +198,7 @@ struct SheetTabs: View {
     @ObservedObject var r: SpreadsheetRenderer
     var body: some View {
         let tabs = r.tabSheets, hidden = r.hiddenSheetCount
-        if tabs.count > 1 || hidden > 0 {
+        if tabs.count > 1 || hidden > 0 || (r.canRenameWorksheets && !tabs.isEmpty) {
             HStack(spacing: 0) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 2) {
@@ -227,6 +247,47 @@ struct SheetTabs: View {
         }
         .buttonStyle(.plain)
         .help(s.isHidden ? "「\(s.name)」在原文件里是隐藏的" : s.name)
+        .contextMenu {
+            if r.canRenameWorksheets { Button("重命名工作表…") { r.promptToRenameWorksheet(i) } }
+        }
+    }
+}
+
+extension SpreadsheetRenderer {
+    var canRenameWorksheets: Bool { workbookLoaded && viewMode == 0 && saveBase != nil && !workbook.structureLocked }
+
+    func promptToRenameWorksheet(_ index: Int) {
+        guard canRenameWorksheets, workbook.sheets.indices.contains(index), let window = grid.window else { return }
+        endEditing(commit: true)
+        let name = workbook.sheets[index].name
+        let input = NSTextField(string: name)
+        input.frame = NSRect(x: 0, y: 0, width: 265, height: 24)
+        input.setAccessibilityLabel("工作表名称")
+        let alert = NSAlert()
+        alert.messageText = "重命名工作表"
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+        alert.addButton(withTitle: "重命名")
+        alert.addButton(withTitle: "取消")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.renameWorksheet(index, to: input.stringValue)
+        }
+    }
+
+    @discardableResult
+    func renameWorksheet(_ index: Int, to name: String) -> Bool {
+        guard canRenameWorksheets else { return false }
+        endEditing(commit: true)
+        let before = snapshot()
+        do {
+            guard try doc.renameWorksheet(at: index, to: name) else { return false }
+            finishSelectionEdit(before, name: "重命名工作表")
+            return true
+        } catch {
+            editNotice(error.localizedDescription)
+            return false
+        }
     }
 }
 

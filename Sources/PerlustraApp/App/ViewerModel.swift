@@ -285,6 +285,7 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
 
     func rendererDidUpdate() {
         guard let r = renderer else { return }
+        if isCurrent, let w = window, w.isDocumentEdited != r.hasUnsavedChanges { w.isDocumentEdited = r.hasUnsavedChanges }
         // Everything showing a model redraws at each assignment, so only real changes are made.
         let sections = r.infoSections + openingNotes(r)
         if !InfoSection.sameContent(infoSections, sections) { infoSections = sections }

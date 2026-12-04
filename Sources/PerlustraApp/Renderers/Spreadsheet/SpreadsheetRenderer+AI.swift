@@ -83,12 +83,7 @@ extension SpreadsheetRenderer: AIDocumentTools {
     }
 
     func aiRun(_ name: String, _ args: AIJSON) async -> AIToolOutput {
-        if !workbookLoaded {
-            viewMode = 0
-            loadWorkbookForTools()
-            await workbookTask?.value
-            guard workbookLoaded else { return .error("这个表格无法载入表格工具") }
-        }
+        guard workbookLoaded else { return .error("这个表格尚未载入") }
         if let n = args["sheet"]?.string, !n.isEmpty {
             guard let i = workbook.sheetIndex(named: n) else {
                 return .error("没有叫「\(n)」的工作表。现有：" + workbook.sheets.map(\.name).joined(separator: "、"))

@@ -12,11 +12,13 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
     private var inV = false, inF = false, inIsT = false
     private var nextRow = 0, nextCol = 0
     var styleIDs: [Int: Int] = [:]
+    var rowStyleIDs: [Int: Int] = [:], columnStyleIDs: [Int: Int] = [:]
     var colWidths: [Int: Double] = [:]
     var rowHeights: [Int: Double] = [:]
     var customHeightRows = Set<Int>()
     var defaultRowHeight: Double?
     private var fType = "", fShared = ""
+    private var sharedGroups: [Int: String] = [:]
     private var sharedMasters: [String: (formula: String, r: Int, c: Int)] = [:]
     /// Slaves that appeared before their master. Resolved once the sheet is finished.
     private var pendingShared: [(si: String, r: Int, c: Int)] = []
@@ -24,6 +26,7 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
     var hiddenCols = Set<Int>()
     var merges: [MergeRange] = []
     var frozenRows = 0, frozenCols = 0
+    private var hasSheetView = false, insideFirstSheetView = false
     var showGrid = true
     var zoomScale: Double = 100
     var defaultColWidth: Double?
@@ -52,7 +55,10 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
     func makeSheet(name: String) -> Sheet {
         resolvePendingShared()
         var s = Sheet(name: name, rows: rows, formulas: formulas)
+        s.sharedGroups = sharedGroups
         s.styleIDs = styleIDs
+        s.rowStyleIDs = rowStyleIDs
+        s.columnStyleIDs = columnStyleIDs
         s.columnWidths = colWidths
         s.rowHeights = rowHeights
         s.customHeightRows = customHeightRows
@@ -60,6 +66,7 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
         s.hiddenRows = hiddenRows
         s.hiddenColumns = hiddenCols
         s.merges = merges
+        s.hasSheetView = hasSheetView
         s.frozenRows = frozenRows
         s.frozenColumns = frozenCols
         s.showGridLines = showGrid
@@ -73,7 +80,8 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
         let padCap = min(SpreadsheetReader.maxRows - 1, s.rows.count + SpreadsheetReader.maxLayoutPadding)
         let mergeEnd = merges.map(\.r1).max() ?? -1
         let heightEnd = customHeightRows.filter { $0 < s.rows.count + 64 }.max() ?? -1
-        let lastLayoutRow = min(max(mergeEnd, heightEnd), padCap)
+        let styleEnd = styleIDs.keys.map { $0 / 16384 }.max() ?? -1
+        let lastLayoutRow = min(max(mergeEnd, heightEnd, styleEnd), padCap)
         if lastLayoutRow >= s.rows.count && lastLayoutRow < SpreadsheetReader.maxRows {
             let extra = lastLayoutRow + 1 - s.rows.count
             s.rows.append(contentsOf: Array(repeating: [], count: extra))
@@ -88,49 +96,63 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
     func run(_ d: Data) { let x = XMLParser(data: d); x.delegate = self; x.parse() }
 
     static func parseRef(_ s: String) -> (Int, Int)? {
-        let letters = s.prefix { $0.isLetter }
-        guard let col = Sheet.columnIndex(String(letters)), let row = Int(s.dropFirst(letters.count)) else { return nil }
-        return (row - 1, col)
+        MergeRange.cellRef(s)
     }
 
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String: String] = [:]) {
         if ConditionalFormatReader.handles(name) { conditional.start(name, a) }
         switch name {
         case "row":
-            r = (a["r"].flatMap(Int.init) ?? (nextRow + 1)) - 1
+            let number = a["r"].flatMap(Int.init) ?? nextRow + 1
+            r = (1...FormulaRefs.maxRow + 1).contains(number) ? number - 1 : -1
             nextRow = r + 1
             nextCol = 0
+            if let id = a["s"].flatMap(Int.init), ["1", "true"].contains(a["customFormat"] ?? "") { rowStyleIDs[r] = id }
             if let ht = a["ht"].flatMap(Double.init) {
                 rowHeights[r] = ht
                 if a["customHeight"] == "1" || a["customHeight"] == "true" { customHeightRows.insert(r) }
             }
             if a["hidden"] == "1" || a["hidden"] == "true" { hiddenRows.insert(r) }
         case "col":
-            guard let lo = a["min"].flatMap(Int.init), let hi = a["max"].flatMap(Int.init), lo >= 1 else { return }
+            guard let lo = a["min"].flatMap(Int.init), let hi = a["max"].flatMap(Int.init), lo >= 1, hi >= lo, lo <= 16384 else { return }
             let w = a["width"].flatMap(Double.init)
             let hidden = a["hidden"] == "1" || a["hidden"] == "true"
-            for c in (lo - 1)...min(hi - 1, lo + 1024) {
+            let id = a["style"].flatMap(Int.init)
+            for c in (lo - 1)...min(hi - 1, FormulaRefs.maxCol) {
+                if let id { columnStyleIDs[c] = id }
                 if let w { colWidths[c] = w }
                 if hidden { hiddenCols.insert(c) }
             }
         case "mergeCell": if let ref = a["ref"], let m = MergeRange.parse(ref) { merges.append(m) }
         case "pane":
+            guard insideFirstSheetView else { return }
             if a["state"] == "frozen" || a["state"] == "frozenSplit" {
-                frozenRows = Int(Double(a["ySplit"] ?? "0") ?? 0)
-                frozenCols = Int(Double(a["xSplit"] ?? "0") ?? 0)
+                if let count = a["ySplit"].flatMap(Double.init), (0...Double(FormulaRefs.maxRow)).contains(count) { frozenRows = Int(count) }
+                if let count = a["xSplit"].flatMap(Double.init), (0...Double(FormulaRefs.maxCol)).contains(count) { frozenCols = Int(count) }
             }
         case "sheetView":
+            guard !hasSheetView else { return }
+            hasSheetView = true
+            insideFirstSheetView = true
             if a["showGridLines"] == "0" || a["showGridLines"] == "false" { showGrid = false }
             if let z = a["zoomScale"].flatMap(Double.init), z >= 10, z <= 400 { zoomScale = z }
         case "sheetFormatPr":
             defaultColWidth = a["defaultColWidth"].flatMap(Double.init)
             defaultRowHeight = a["defaultRowHeight"].flatMap(Double.init)
         case "c":
-            if let ref = a["r"], let (rr, cc) = SheetXMLParser.parseRef(ref) { r = rr; c = cc } else { c = nextCol }
+            if let ref = a["r"] {
+                guard let (rr, cc) = Self.parseRef(ref) else { c = -1; return }
+                r = rr; c = cc
+            } else {
+                c = nextCol
+            }
             nextCol = c + 1
             type = a["t"] ?? "n"
-            style = a["s"].flatMap(Int.init) ?? 0
-            if style != 0 { styleIDs[Sheet.key(r, c)] = style }
+            let explicit = a["s"].flatMap(Int.init)
+            style = explicit ?? rowStyleIDs[r] ?? columnStyleIDs[c] ?? 0
+            if let explicit, r >= 0, (0...FormulaRefs.maxCol).contains(c), explicit != 0 || rowStyleIDs[r] != nil || columnStyleIDs[c] != nil {
+                styleIDs[Sheet.key(r, c)] = explicit
+            }
             value = ""; formula = ""; fType = ""; fShared = ""
             inline.reset()
         case "is": inIs = true
@@ -151,6 +173,7 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
         if ConditionalFormatReader.handles(name) { conditional.end(name) }
         switch name {
+        case "sheetView": insideFirstSheetView = false
         case "v": inV = false
         case "f": inF = false
         case "r", "rPr": if inIs { inline.end(name) }
@@ -168,12 +191,16 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
             }
             let cell: CellValue
             switch type {
-            case "s": cell = Int(value).flatMap { $0 < shared.count ? .text(shared[$0]) : nil } ?? .empty
+            case "s": cell = Int(value).flatMap { shared.indices.contains($0) ? .text(shared[$0]) : nil } ?? .empty
             case "str", "inlineStr": cell = value.isEmpty ? .empty : .text(value)
             case "b": cell = .bool(value == "1")
             case "e": cell = .error(value)
             default:
-                if let d = Double(value) { cell = dateStyles.contains(style) ? .date(d) : .number(d) } else { cell = value.isEmpty ? .empty : .text(value) }
+                if let d = Double(value), d.isFinite {
+                    cell = dateStyles.contains(style) ? .date(d) : .number(d)
+                } else {
+                    cell = value.isEmpty ? .empty : .text(value)
+                }
             }
             while rows.count <= r { rows.append([]) }
             if !cell.isEmpty || !formula.isEmpty {
@@ -182,6 +209,7 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
             }
             // Shared formulas: the first cell carries the text, the others repeat it shifted.
             if fType == "shared", !fShared.isEmpty {
+                sharedGroups[Sheet.key(r, c)] = fShared
                 if !formula.isEmpty {
                     sharedMasters[fShared] = (formula, r, c)
                 } else if let m = sharedMasters[fShared] {

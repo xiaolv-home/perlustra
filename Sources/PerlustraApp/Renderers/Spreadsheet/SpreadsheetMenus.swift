@@ -18,12 +18,8 @@ extension SpreadsheetRenderer {
         return m
     }
 
-    /// Rows / columns the selection spans (view rows, sheet columns on screen).
-    var selectedRowCount: Int { rects.last.map { min($0.r1, visible.count - 1) - $0.r0 + 1 } ?? 1 }
-    var selectedColumnCount: Int { rects.last.map { r in layout.cols.filter { $0 >= r.c0 && $0 <= r.c1 }.count } ?? 1 }
-
     private func addStructureItems(_ item: (String, @escaping () -> Void) -> Void, rows: Bool, cols: Bool) {
-        let n = max(1, selectedRowCount), k = max(1, selectedColumnCount)
+        let n = max(1, selectedRows.count), k = max(1, selectedColumns.count)
         if rows {
             item("在上方插入 \(n) 行") { [weak self] in self?.insertRows(below: false) }
             item("在下方插入 \(n) 行") { [weak self] in self?.insertRows(below: true) }
@@ -44,8 +40,17 @@ extension SpreadsheetRenderer {
             item("拷贝") { [weak self] in self?.gridCopy() }
             item("拷贝统计结果") { [weak self] in self?.copyStats() }
             item("把选区填进计算框") { [weak self] in self?.insertSelectionReference() }
-            if editingEnabled {
-                item("粘贴") { [weak self] in if let t = NSPasteboard.general.string(forType: .string) { self?.gridPaste(t) } }
+            if gridEditable {
+                if canFormat {
+                    item("单元格格式…") { [weak self] in self?.showCellFormat = true }
+                    item("自动求和") { [weak self] in self?.autoSum() }
+                }
+                item("剪切") { [weak self] in self?.gridCut() }
+                item("向下填充") { [weak self] in self?.fillSelection(down: true) }
+                item("向右填充") { [weak self] in self?.fillSelection(down: false) }
+                item("粘贴") { [weak self] in self?.gridPasteFromClipboard() }
+                if canPasteValues { item("仅粘贴值") { [weak self] in self?.gridPasteFromClipboard(.values) } }
+                if canPasteFormats { item("仅粘贴格式") { [weak self] in self?.gridPasteFromClipboard(.formats) } }
                 item("清除内容") { [weak self] in self?.gridClearSelection() }
                 sep()
                 if canMergeSelection { item("合并单元格") { [weak self] in self?.mergeSelection() } }
@@ -78,7 +83,7 @@ extension SpreadsheetRenderer {
             item("隐藏所选行") { [weak self] in self?.hideSelectedRows() }
             item("隐藏所选列") { [weak self] in
                 guard let self else { return }
-                self.hideColumns(Array(Set(self.rects.flatMap { Array($0.c0...$0.c1) })))
+                self.hideColumns(Array(self.selectedColumns))
             }
             if hiddenCount.rows + hiddenCount.cols > 0 { item("显示全部隐藏的行和列") { [weak self] in self?.unhideAll() } }
             if isFiltered { item("清除筛选和排序") { [weak self] in self?.clearFilters() } }
@@ -90,7 +95,7 @@ extension SpreadsheetRenderer {
             item("排序与筛选…") { [weak self] in self?.openColumnPanel(c) }
             item("升序排序") { [weak self] in self?.sort(column: c, ascending: true) }
             item("降序排序") { [weak self] in self?.sort(column: c, ascending: false) }
-            if editingEnabled {
+            if gridEditable {
                 sep()
                 addStructureItems(item, rows: false, cols: true)
             }
@@ -102,15 +107,15 @@ extension SpreadsheetRenderer {
             item("自动调整列宽") { [weak self] in self?.gridAutoFitColumn(c) }
             item("隐藏所选列") { [weak self] in
                 guard let self else { return }
-                self.hideColumns(Array(Set(self.rects.flatMap { Array($0.c0...$0.c1) })))
+                self.hideColumns(Array(self.selectedColumns))
             }
-            if hiddenCount.cols > 0 { item("显示全部隐藏的列") { [weak self] in self?.unhideAll() } }
+            if hiddenCount.cols > 0 { item("显示全部隐藏的列") { [weak self] in self?.unhideAll(rows: false) } }
         }
     }
 
     func gridRowMenu(row: Int) -> NSMenu? {
         menu { item, sep in
-            if editingEnabled {
+            if gridEditable {
                 addStructureItems(item, rows: true, cols: false)
                 sep()
             }
@@ -123,18 +128,8 @@ extension SpreadsheetRenderer {
                 sep()
             }
             item("隐藏所选行") { [weak self] in self?.hideSelectedRows() }
-            if hiddenCount.rows > 0 { item("显示全部隐藏的行") { [weak self] in self?.unhideAll() } }
+            if hiddenCount.rows > 0 { item("显示全部隐藏的行") { [weak self] in self?.unhideAll(columns: false) } }
         }
     }
 
-    func gridCopy() {
-        guard let rect = rects.last else { return }
-        var lines: [String] = []
-        let cols = layout.cols.filter { $0 >= rect.c0 && $0 <= rect.c1 }
-        for r in rect.r0...min(rect.r1, visible.count - 1) {
-            lines.append(cols.map { sheet.cell(visible[r], $0).display.replacingOccurrences(of: "\t", with: " ") }.joined(separator: "\t"))
-        }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
-    }
 }

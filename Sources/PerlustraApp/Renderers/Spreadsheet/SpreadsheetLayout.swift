@@ -27,7 +27,7 @@ extension SpreadsheetRenderer {
     func rebuildAutoWidths() {
         autoWidths = [:]
         let s = sheet
-        guard s.columnCount > 0 else { return }
+        guard s.columnCount > 0, s.defaultColumnWidth == nil else { return }
         let f = NSFont.systemFont(ofSize: 11 * SheetMetrics.fontScale)
         let bold = NSFont.systemFont(ofSize: 11 * SheetMetrics.fontScale, weight: .semibold)
         let sample = visible.prefix(200)
@@ -96,18 +96,24 @@ extension SpreadsheetRenderer {
     func rebuildLayout() {
         let s = sheet, q = query
         var L = GridLayout()
-        L.cols = (0..<s.columnCount).filter { !q.hiddenColumns.contains($0) }
-        L.colPos = Array(repeating: -1, count: s.columnCount)
+        let count = gridEditable ? min(FormulaRefs.maxCol + 1, max(16, s.columnCount + 4)) : s.columnCount
+        L.cols = (0..<count).filter { !q.hiddenColumns.contains($0) }
+        L.colPos = Array(repeating: -1, count: count)
         for (i, c) in L.cols.enumerated() { L.colPos[c] = i }
         L.xs.reserveCapacity(L.cols.count + 1)
         for c in L.cols { L.xs.append(L.xs[L.xs.count - 1] + (colWidthPx(c) * zoom).rounded()) }
         L.ys.reserveCapacity(visible.count + 1)
         for sr in visible { L.ys.append(L.ys[L.ys.count - 1] + max(1, (rowHeightPx(sr) * zoom).rounded())) }
-        // Header rows (and the title rows above them) stay on top, unless they would fill the view.
-        var k = 0
-        if let h = q.headerRowIndex { while k < visible.count && visible[k] <= h { k += 1 } }
-        let room = max(grid.bounds.height, 500) - GridView.headerHeight
-        if k > 0 && L.ys[k] > room * 0.42 { k = 0 }
+        var k = requestedFrozenViewRows
+        if s.hasSheetView || s.frozenRows > 0 {
+            // A large imported pane can leave no room for the scrolling rows at this zoom.
+            // Limit the displayed band while leaving the workbook's pane settings intact.
+            if L.ys[k] > maximumFrozenHeight { k = L.row(at: maximumFrozenHeight) }
+        } else {
+            // For files without a saved sheet view, retain the existing auto-header behavior.
+            let room = max(grid.bounds.height, 500) - GridView.headerHeight
+            if L.ys[k] > room * 0.42 { k = 0 }
+        }
         L.frozenRows = k
         layout = L
         viewRowOf = Array(repeating: -1, count: s.rows.count + 1)
@@ -142,11 +148,7 @@ extension SpreadsheetRenderer {
     }
 
     func mergeRect(_ mv: MergeView) -> NSRect? {
-        let L = layout
-        var p0: Int?, p1: Int?
-        for c in mv.m.c0...mv.m.c1 { if let p = L.position(of: c) { if p0 == nil { p0 = p }; p1 = p } }
-        guard let a = p0, let b = p1, mv.vr1 < L.rowCount else { return nil }
-        return NSRect(x: L.xs[a], y: L.ys[mv.vr0], width: L.xs[b + 1] - L.xs[a], height: L.ys[mv.vr1 + 1] - L.ys[mv.vr0])
+        layout.rect(GridRect(GridPoint(row: mv.vr0, col: mv.m.c0), GridPoint(row: mv.vr1, col: mv.m.c1)))
     }
 
     /// Grid rectangle of a cell, widened to its merged area when it is a merge's top-left.

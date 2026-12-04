@@ -7,9 +7,6 @@ import PerlustraCore
 extension SpreadsheetRenderer {
     // MARK: Calculating
 
-    var editingEnabled: Bool { AppSettings.shared.spreadsheetEditing }
-    var gridEditable: Bool { editingEnabled }
-
     /// Return in the calculator: the result appears beside it.
     func calculate() {
         let t = normalizedCalc

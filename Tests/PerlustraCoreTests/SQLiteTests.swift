@@ -138,18 +138,20 @@ struct SQLiteTests {
 
     @Test("取消能打断正在跑的慢查询")
     func cancel() throws {
-        let url = try Self.makeDatabase { db in
-            Self.exec(db, "CREATE TABLE t (i INTEGER)")
-            Self.exec(db, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c LIMIT 5000) INSERT INTO t SELECT i FROM c")
-            // 两两配对 2500 万次：不打断要好几秒。
-            Self.exec(db, "CREATE VIEW slow AS SELECT a.i FROM t a, t b WHERE a.i + b.i = -1")
-        }
+        let url = try Self.makeDatabase { db in Self.exec(db, "CREATE TABLE t (i INTEGER)") }
         defer { try? FileManager.default.removeItem(at: url) }
         let token = SQLiteCancellation()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { token.cancel() }
-        let start = Date()
-        #expect(throws: SQLiteError.cancelled) { try SQLiteReader.sample(url: url, table: "slow", limit: 10, cancel: token) }
-        #expect(Date().timeIntervalSince(start) < 1.5)
+        let connection = try SQLiteReader.Connection(url, cancel: token)
+        let sql = "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c LIMIT 50000) SELECT i FROM c"
+        var received = 0
+        #expect(throws: SQLiteError.cancelled) {
+            try connection.query(sql) { _ in
+                received += 1
+                // Cancel once SQLite has started stepping, independently of runner load.
+                if received == 1 { token.cancel() }
+            }
+        }
+        #expect((1..<50000).contains(received))
     }
 
     @Test("损坏文件报错而不是崩")

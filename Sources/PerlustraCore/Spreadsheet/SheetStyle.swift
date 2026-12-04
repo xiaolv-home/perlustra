@@ -20,6 +20,7 @@ public struct CellStyle: Hashable, Sendable {
     public var italic = false
     public var underline = false
     public var strike = false
+    public var fontName: String?
     public var fontSize: Double?
     public var hAlign: HAlign?
     public var vAlign: VAlign?
@@ -42,16 +43,21 @@ public struct MergeRange: Hashable, Sendable {
     public var ref: String { "\(Sheet.columnName(c0))\(r0 + 1):\(Sheet.columnName(c1))\(r1 + 1)" }
 
     public static func parse(_ ref: String) -> MergeRange? {
-        let parts = ref.split(separator: ":").map(String.init)
+        let parts = ref.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
         guard parts.count == 2, let a = cellRef(parts[0]), let b = cellRef(parts[1]) else { return nil }
         return MergeRange(r0: min(a.0, b.0), c0: min(a.1, b.1), r1: max(a.0, b.0), c1: max(a.1, b.1))
     }
 
-    static func cellRef(_ s: String) -> (Int, Int)? {
-        let t = s.replacingOccurrences(of: "$", with: "")
-        let letters = t.prefix { $0.isLetter }
-        guard let c = Sheet.columnIndex(String(letters)), let r = Int(t.dropFirst(letters.count)) else { return nil }
-        return (r - 1, c)
+    /// Resolves a single A1 reference inside Excel's worksheet limits.
+    public static func cellRef(_ s: String) -> (row: Int, col: Int)? {
+        let address = s.first == "$" ? s.dropFirst() : s[...]
+        let letters = address.prefix { $0.isASCII && $0.isLetter }
+        let suffix = address.dropFirst(letters.count)
+        let digits = suffix.first == "$" ? suffix.dropFirst() : suffix
+        guard let col = Sheet.columnIndex(String(letters)), !digits.isEmpty, digits.count <= 7,
+            digits.allSatisfy({ $0.isASCII && $0.isNumber }), let row = Int(digits), (1...FormulaRefs.maxRow + 1).contains(row)
+        else { return nil }
+        return (row - 1, col)
     }
 }
 

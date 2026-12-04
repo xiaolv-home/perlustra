@@ -3,16 +3,21 @@ import PerlustraCore
 
 /// A rectangle of cells in *view* coordinates: rows index the visible-row list, columns are sheet columns.
 struct GridRect: Equatable {
+    enum Kind { case cells, rows, columns }
+
     var r0: Int, r1: Int, c0: Int, c1: Int
-    init(_ a: GridPoint, _ b: GridPoint) {
+    let kind: Kind
+    init(_ a: GridPoint, _ b: GridPoint, kind: Kind = .cells) {
+        self.kind = kind
         r0 = min(a.row, b.row); r1 = max(a.row, b.row)
         c0 = min(a.col, b.col); c1 = max(a.col, b.col)
     }
     func contains(_ r: Int, _ c: Int) -> Bool { r >= r0 && r <= r1 && c >= c0 && c <= c1 }
+    func contains(_ other: GridRect) -> Bool { contains(other.r0, other.c0) && contains(other.r1, other.c1) }
     var cellCount: Int { (r1 - r0 + 1) * (c1 - c0 + 1) }
 }
 
-struct GridPoint: Equatable, Hashable {
+struct GridPoint: Equatable, Hashable, Sendable {
     var row: Int
     var col: Int
 }
@@ -63,16 +68,28 @@ struct GridLayout {
         return NSRect(x: xs[i], y: ys[row], width: xs[i + 1] - xs[i], height: ys[row + 1] - ys[row])
     }
 
+    /// Column positions are contiguous on screen even when Excel column indices have gaps.
+    func columnPositions(from first: Int, through last: Int) -> Range<Int> {
+        func boundary(_ predicate: (Int) -> Bool) -> Int {
+            var lo = 0
+            var hi = cols.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if predicate(cols[mid]) { lo = mid + 1 } else { hi = mid }
+            }
+            return lo
+        }
+        return boundary { $0 < first }..<boundary { $0 <= last }
+    }
+
     /// Screen rectangle covered by a selection (hidden columns at its edges are skipped).
     func rect(_ g: GridRect) -> NSRect? {
         guard rowCount > 0 else { return nil }
         let r0 = max(0, g.r0), r1 = min(rowCount - 1, g.r1)
         guard r0 <= r1 else { return nil }
-        var p0: Int?, p1: Int?
-        for c in g.c0...min(g.c1, max(g.c0, colPos.count - 1)) {
-            if let p = position(of: c) { if p0 == nil { p0 = p }; p1 = p }
-        }
-        guard let a = p0, let b = p1 else { return nil }
-        return NSRect(x: xs[a], y: ys[r0], width: xs[b + 1] - xs[a], height: ys[r1 + 1] - ys[r0])
+        let columns = columnPositions(from: g.c0, through: g.c1)
+        guard !columns.isEmpty else { return nil }
+        let x0 = xs[columns.lowerBound]
+        return NSRect(x: x0, y: ys[r0], width: xs[columns.upperBound] - x0, height: ys[r1 + 1] - ys[r0])
     }
 }

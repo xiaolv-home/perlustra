@@ -25,10 +25,11 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
     /// Sheets the file hides get a tab only after the reader asks for them, as in Excel.
     @Published var showHiddenSheets = false
     @Published var formulaText = ""
+    var formulaDraft: (row: Int, col: Int, input: String)?
     @Published var resultText = ""
     @Published var resultIsError = false
     @Published var address = "A1"
-    @Published var searchText = ""
+    @Published var searchText = "" { didSet { if searchText != oldValue { searchTextChanged() } } }
     /// The calculator bar's formula (never written into the file).
     @Published var calcText = ""
     /// Other workbooks referenced as [文件.xlsx]: picked by the user, and loaded ones.
@@ -44,11 +45,21 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
     var doc = SpreadsheetDocument(workbook: Workbook(sheets: [], source: ""))
     var workbook: Workbook { doc.workbook }
     var resizeSnapshot: Snapshot?
-    @Published var dirty = false
+    @Published var showCellFormat = false
+    var documentRevision = 0
+    @Published var saving = false
+    var saveCallbacks: [(Bool) -> Void] = []
+    var leavingAfterSave = false
+    var sourceVersion: SpreadsheetFileVersion?
+    var dirty: Bool { doc.hasChanges }
+    var reportedUnsavedChanges = false
+    lazy var clipboard = NSPasteboard.general
+    var copiedCells: GridClipboard?
     var editor: CellEditor?
     /// The .xlsx we patch on save: the file itself, or Numbers' conversion of xls/numbers.
     var saveBase: URL?
     var queries: [SheetQuery] = []
+    private(set) var visibleDataRowCount = 0
     private(set) var visible: [Int] = []
     var rects: [GridRect] = []
     var active = GridPoint(row: 0, col: 0)
@@ -57,6 +68,9 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
     var matchList: [GridPoint] = []
     var matchCursor = -1
     var matchQuery = ""
+    var matchStep: Int?
+    var matchTruncated = false
+    var searchTask: Task<Void, Never>?
     var computedCount = 0
 
     // Layout and drawing caches (see SpreadsheetPainter)
@@ -101,23 +115,12 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
         self.file = file
         self.host = host
         buildView()
-        // Perlustra is a viewer first: formatted workbooks open as they look in Excel, and are only
-        // parsed (or converted by Numbers) once the table tools are asked for. Text tables (CSV)
-        // have no formatting, so they open in the table tools.
-        if file.format.family != .csv && AppSettings.shared.spreadsheetOpensOriginal {
-            let url = file.url
-            let saved = await Task.detached(priority: .userInitiated) { SpreadsheetReader.savedZoom(xlsx: url) }.value
-            originalSheetZoom = saved.map { CGFloat($0) / 100 } ?? 1
-            viewMode = 1
-            return container
-        }
         try await loadWorkbook()
         return container
     }
 
     /// True once the file has been read into Perlustra's own table.
     private(set) var workbookLoaded = false
-    var workbookTask: Task<Void, Never>?
     private var originalSheetZoom: CGFloat = 1
 
     /// Reads (and for xls/Numbers, converts) the workbook into the table tools.
@@ -151,13 +154,22 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
         }
         let isODS = ext == "ods" || token == "ods"
         if !needsConversion && !isCSV && !isODS { saveBase = url }
-        var wb: Workbook = try await Task.detached(priority: .userInitiated) {
-            if isCSV { return try SpreadsheetReader.readDelimited(url: source, delimiter: delimiter) }
-            if isODS { return try SpreadsheetReader.readODS(url: source) }
-            return try SpreadsheetReader.readXLSX(url: source)
+        let (opened, version) = try await Task.detached(priority: .userInitiated) {
+            let version = SpreadsheetFileVersion(at: source)
+            let wb: Workbook
+            if isCSV {
+                wb = try SpreadsheetReader.readDelimited(url: source, delimiter: delimiter)
+            } else if isODS {
+                wb = try SpreadsheetReader.readODS(url: source)
+            } else {
+                wb = try SpreadsheetReader.readXLSX(url: source)
+            }
+            return (wb, version)
         }.value
+        sourceVersion = version
         try Task.checkCancellation()
         host.reportProgress(nil, label: nil)
+        var wb = opened
         // An empty workbook is shown as the empty table it is.
         if wb.sheets.isEmpty { wb.sheets = [Sheet(name: "Sheet1", rows: [])] }
         doc = SpreadsheetDocument(workbook: wb)
@@ -178,25 +190,6 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
         originalSheetZoom = CGFloat(wb.sheets[sheetIndex].zoomScale) / 100
         reloadSheet(resetSelection: true)
         adoptSavedZoom()
-    }
-
-    /// Switching to the table tools the first time reads the workbook in the background.
-    func loadWorkbookForTools() {
-        guard !workbookLoaded, workbookTask == nil else { return }
-        workbookTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await self.loadWorkbook()
-                if self.viewMode == 0 { self.container.window?.makeFirstResponder(self.grid) }
-            } catch {
-                self.host?.reportProgress(nil, label: nil)
-                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                self.host?.showNotice("无法用表格工具打开：\(msg)", style: .warning, action: nil)
-                self.viewMode = 1
-            }
-            self.workbookTask = nil
-            self.host?.rendererDidUpdate()
-        }
     }
 
     private func buildView() {
@@ -233,7 +226,7 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
 
     // MARK: Original view
 
-    /// 0 = Perlustra's table tools, 1 = the original file through Quick Look (full fidelity, read-only).
+    /// 0 = editable table, 1 = on-demand Quick Look preview of the file on disk.
     @Published var viewMode = 0 { didSet { if viewMode != oldValue { applyViewMode() } } }
     private let body = NSView()
     private var original: OriginalPreview?
@@ -264,7 +257,6 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
             original?.isHidden = true
             body.isHidden = false
             container.window?.makeFirstResponder(grid)
-            loadWorkbookForTools()
         }
         host?.rendererDidUpdate()
     }
@@ -274,6 +266,12 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
     func reloadSheet(resetSelection: Bool = false) {
         headerRow = query.headerRow
         visible = query.visibleRows(in: sheet)
+        visibleDataRowCount = visible.count
+        // Keep a writable margin without adding unused cells to the workbook.
+        if gridEditable && query.filters.isEmpty && query.sortColumn == nil && sheet.rows.count < SpreadsheetReader.maxRows {
+            let end = min(SpreadsheetReader.maxRows, max(40, sheet.rows.count + 12))
+            visible.append(contentsOf: (sheet.rows.count..<end).filter { !query.hiddenRows.contains($0) })
+        }
         rebuildMerges()
         if autoWidthsFor != sheetIndex { rebuildAutoWidths(); autoWidthsFor = sheetIndex }
         rebuildFitHeights()
@@ -282,7 +280,7 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
         // Cell values may have changed: charts read them again.
         drawingPainter.reset()
         rebuildLayout()
-        if resetSelection || active.row >= visible.count || active.col >= sheet.columnCount {
+        if resetSelection || active.row >= visible.count || layout.position(of: active.col) == nil {
             let start = GridPoint(row: 0, col: layout.cols.first ?? 0)
             rects = [GridRect(start, start)]
             active = start
@@ -345,11 +343,11 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
     // MARK: Renderer
 
     func cleanup() {
-        workbookTask?.cancel()
+        documentRevision += 1
+        workbookLoaded = false
+        resetSearch()
         history.removeAllActions()
-        editor?.removeFromSuperview()
-        editor = nil
-        host?.window?.isDocumentEdited = false
+        endEditing(commit: false)
         popover?.close()
         cellTextPanel?.close()
         original?.close()
@@ -358,8 +356,7 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
         doc = SpreadsheetDocument(workbook: Workbook(sheets: [], source: ""))
     }
 
-    var hasUnsavedChanges: Bool { dirty }
-    func saveChanges(completion: @escaping (Bool) -> Void) { save(completion: completion) }
+    var hasUnsavedChanges: Bool { dirty || editor?.hasChanges == true || formulaDraft != nil }
 
     var presentation: StagePresentation { .sheet }
     var wantsArrowKeys: Bool { true }
@@ -372,7 +369,7 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
         case .find, .findNext, .findPrevious, .copy, .toggleSource: return true
         case .saveAs, .exportCSV, .exportXLSX: return workbookLoaded
         case .zoomIn, .zoomOut, .actualSize: return true
-        case .save: return dirty
+        case .save: return hasUnsavedChanges
         default: return false
         }
     }
@@ -385,7 +382,7 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
         case .exportCSV: export(asCSV: true)
         case .exportXLSX: export(asCSV: false)
         case .find: viewMode = 0; focusSearch = true
-        case .findNext: if matchList.isEmpty { runSearch() } else { findNext(1) }
+        case .findNext: findNext(1)
         case .findPrevious: findNext(-1)
         case .zoomIn: stepZoom(1)
         case .zoomOut: stepZoom(-1)
@@ -398,15 +395,16 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
 
     var statusText: String {
         if viewMode == 1 {
-            return "原样（只读）" + (abs(originalZoom - 1) > 0.001 ? " · 缩放 \(Int((originalZoom * 100).rounded()))%" : "") + (dirty ? " · ● 已修改（⌘S 保存）" : "")
+            return "原样（只读）" + (abs(originalZoom - 1) > 0.001 ? " · 缩放 \(Int((originalZoom * 100).rounded()))%" : "")
+                + (hasUnsavedChanges ? " · ● 已修改（⌘S 保存）" : "")
         }
-        guard workbookLoaded else { return workbookTask != nil ? "正在读取表格…" : "" }
+        guard workbookLoaded else { return "正在读取表格…" }
         let total = max(0, sheet.rows.count - query.firstDataRow)
-        let shownData = visible.count - query.pinnedRows.filter { !query.hiddenRows.contains($0) }.count
+        let shownData = visibleDataRowCount - query.pinnedRows.filter { $0 < sheet.rows.count && !query.hiddenRows.contains($0) }.count
         var parts: [String] = []
         parts.append(shownData == total ? "\(Fmt.number(total)) 行 × \(sheet.columnCount) 列" : "显示 \(Fmt.number(shownData)) / \(Fmt.number(total)) 行")
         if abs(zoom - 1) > 0.001 { parts.append("缩放 \(Int((zoom * 100).rounded()))%") }
-        if dirty { parts.append("● 已修改（⌘S 保存）") }
+        if hasUnsavedChanges { parts.append("● 已修改（⌘S 保存）") }
         if stats.cells > 1 {
             parts.append("已选 \(Fmt.number(stats.cells)) 格")
             if stats.numeric > 0 {

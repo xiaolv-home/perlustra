@@ -205,7 +205,7 @@ final class GridRowGutter: NSView {
         let whole = rects.contains { $0.r0 <= r && r <= $0.r1 && $0.c0 <= (L.cols.first ?? 0) && $0.c1 >= (L.cols.last ?? 0) }
         if !whole, let first = L.cols.first, let last = L.cols.last {
             owner.gridSelect(
-                [GridRect(GridPoint(row: r, col: first), GridPoint(row: r, col: last))],
+                [GridRect(GridPoint(row: r, col: first), GridPoint(row: r, col: last), kind: .rows)],
                 active: GridPoint(row: r, col: first), anchor: GridPoint(row: r, col: first))
         }
         return owner.gridRowMenu(row: r)

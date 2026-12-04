@@ -5,8 +5,9 @@ public struct CellChange: Sendable, Equatable {
     public var sheet: Int, row: Int, col: Int
     public var value: CellValue
     public var formula: String?
-    public init(sheet: Int, row: Int, col: Int, value: CellValue, formula: String?) {
-        self.sheet = sheet; self.row = row; self.col = col; self.value = value; self.formula = formula
+    public var richText: [RichRun]?
+    public init(sheet: Int, row: Int, col: Int, value: CellValue, formula: String?, richText: [RichRun]? = nil) {
+        self.sheet = sheet; self.row = row; self.col = col; self.value = value; self.formula = formula; self.richText = richText
     }
 }
 
@@ -18,6 +19,15 @@ public struct SpreadsheetDocument: Sendable {
     public private(set) var edited: [Int: Set<Int>] = [:]
     public private(set) var structure: [Int: [StructOp]] = [:]
     public private(set) var layoutEdits: [Int: SheetLayoutEdits] = [:]
+    var recalculatedCells: [Int: Set<Int>] = [:]
+    var addedSheets: [Int] = []
+    /// Names of renamed sheets in the current on-disk workbook, keyed by stable sheet position.
+    var renamedSheets: [Int: String] = [:]
+    var formulaRemoved = false
+    var formattedCells: [Int: Set<Int>] = [:]
+    var derivedFormats: [DerivedCellFormat] = []
+    var formatIDs: [CellFormatVariant: Int] = [:]
+    var formatOrigins: [Int: Int] = [:]
     /// Sheets whose merged cells were merged or unmerged by hand.
     public private(set) var mergesChanged: Set<Int> = []
 
@@ -25,7 +35,8 @@ public struct SpreadsheetDocument: Sendable {
 
     public var hasChanges: Bool {
         edited.values.contains { !$0.isEmpty } || structure.values.contains { !$0.isEmpty }
-            || layoutEdits.values.contains { !$0.isEmpty } || !mergesChanged.isEmpty
+            || layoutEdits.values.contains { !$0.isEmpty } || !mergesChanged.isEmpty || !addedSheets.isEmpty || formattedCells.values.contains { !$0.isEmpty }
+            || !renamedSheets.isEmpty
     }
 
     public mutating func markSaved() {
@@ -33,6 +44,12 @@ public struct SpreadsheetDocument: Sendable {
         structure = [:]
         layoutEdits = [:]
         mergesChanged = []
+        formattedCells = [:]
+        derivedFormats = []
+        recalculatedCells = [:]
+        formulaRemoved = false
+        addedSheets = []
+        renamedSheets = [:]
     }
 
     // MARK: Cells
@@ -40,9 +57,10 @@ public struct SpreadsheetDocument: Sendable {
     /// Interprets typed input like a spreadsheet: "=…" formula, dates for date-formatted
     /// cells, TRUE/FALSE, numbers, else text.
     public func parseInput(_ text: String, sheet si: Int, row: Int, col: Int) -> (CellValue, String?) {
-        let t = text.trimmingCharacters(in: .newlines)
-        if t.hasPrefix("="), t.count > 1 { return (.empty, t) }
+        let t = text
         if t.isEmpty { return (.empty, nil) }
+        if workbook.style(si, row, col)?.numberFormat == "@" { return (.text(t), nil) }
+        if t.hasPrefix("="), t.count > 1 { return (.empty, t) }
         if let fmt = workbook.style(si, row, col)?.numberFormat, StylesParser.isDateFormat(fmt), let d = CellValue.parseDate(t) { return (.date(d), nil) }
         if case .date = workbook.sheets[si].cell(row, col), let d = CellValue.parseDate(t) { return (.date(d), nil) }
         if ["TRUE", "FALSE"].contains(t.uppercased()) { return (.bool(t.uppercased() == "TRUE"), nil) }
@@ -55,17 +73,29 @@ public struct SpreadsheetDocument: Sendable {
     public mutating func apply(_ changes: [CellChange]) -> [CellChange] {
         var undo: [CellChange] = []
         undo.reserveCapacity(changes.count)
+        var splitGroups: [Int: Set<String>] = [:]
         for ch in changes {
-            var s = workbook.sheets[ch.sheet]
             let key = Sheet.key(ch.row, ch.col)
-            undo.append(CellChange(sheet: ch.sheet, row: ch.row, col: ch.col, value: s.cell(ch.row, ch.col), formula: s.formulas[key]))
-            while s.rows.count <= ch.row { s.rows.append([]) }
-            while s.rows[ch.row].count <= ch.col { s.rows[ch.row].append(.empty) }
-            s.rows[ch.row][ch.col] = ch.value
-            s.formulas[key] = ch.formula
-            if ch.col >= s.columnCount { s.columnCount = ch.col + 1 }
-            workbook.sheets[ch.sheet] = s
+            if let group = workbook.sheets[ch.sheet].sharedGroups[key] { splitGroups[ch.sheet, default: []].insert(group) }
+            if workbook.sheets[ch.sheet].formulas[key] != nil && ch.formula == nil { formulaRemoved = true }
+            undo.append(
+                CellChange(
+                    sheet: ch.sheet, row: ch.row, col: ch.col, value: workbook.sheets[ch.sheet].cell(ch.row, ch.col),
+                    formula: workbook.sheets[ch.sheet].formulas[key], richText: workbook.sheets[ch.sheet].richText[key]))
+            while workbook.sheets[ch.sheet].rows.count <= ch.row { workbook.sheets[ch.sheet].rows.append([]) }
+            while workbook.sheets[ch.sheet].rows[ch.row].count <= ch.col { workbook.sheets[ch.sheet].rows[ch.row].append(.empty) }
+            workbook.sheets[ch.sheet].rows[ch.row][ch.col] = ch.value
+            workbook.sheets[ch.sheet].formulas[key] = ch.formula
+            workbook.sheets[ch.sheet].richText[key] = ch.richText
+            if ch.col >= workbook.sheets[ch.sheet].columnCount { workbook.sheets[ch.sheet].columnCount = ch.col + 1 }
             edited[ch.sheet, default: []].insert(key)
+        }
+        for (si, groups) in splitGroups {
+            // Editing the master must not leave its unedited followers pointing at a missing formula.
+            for (key, group) in workbook.sheets[si].sharedGroups where groups.contains(group) {
+                edited[si, default: []].insert(key)
+                workbook.sheets[si].sharedGroups.removeValue(forKey: key)
+            }
         }
         for ch in changes where ch.formula != nil {
             let v = FormulaEngine.evaluate(ch.formula!, in: FormulaContext(workbook: workbook, sheet: ch.sheet))
@@ -87,7 +117,10 @@ public struct SpreadsheetDocument: Sendable {
                     if case .error(let e) = v, e.hasPrefix("#NAME?") || e.hasPrefix("#ERROR") { continue }
                     let r = k / 16384, c = k % 16384
                     guard r < workbook.sheets[si].rows.count, c < workbook.sheets[si].rows[r].count else { continue }
-                    workbook.sheets[si].rows[r][c] = v.cell
+                    if workbook.sheets[si].rows[r][c] != v.cell {
+                        workbook.sheets[si].rows[r][c] = v.cell
+                        recalculatedCells[si, default: []].insert(k)
+                    }
                 }
             }
         }
@@ -99,19 +132,35 @@ public struct SpreadsheetDocument: Sendable {
     /// their cells; every formula will be written out again on save (moved references stay
     /// right, shared formulas become plain ones).
     public mutating func perform(_ ops: [StructOp], sheet si: Int) {
+        guard workbook.sheets.indices.contains(si) else { return }
         for op in ops {
             workbook.apply(op, sheet: si)
+            let frozenRows = workbook.sheets[si].frozenRows
+            switch op {
+            case .insertRows(let at, let count) where at < frozenRows:
+                setFrozenRows(min(FormulaRefs.maxRow, frozenRows + count), sheet: si)
+            case .deleteRows(let at, let count) where at < frozenRows:
+                setFrozenRows(frozenRows - min(count, frozenRows - at), sheet: si)
+            default: break
+            }
             structure[si, default: []].append(op)
-            if let keys = edited[si] {
-                edited[si] = Set(
+            func moved(_ keys: Set<Int>) -> Set<Int> {
+                Set(
                     keys.compactMap { k in
                         let r = k / 16384, c = k % 16384
                         if op.isRowOp { return op.map(r).map { Sheet.key($0, c) } }
-                        return op.map(c).map { Sheet.key(r, $0) }
+                        return op.map(c).flatMap { $0 <= FormulaRefs.maxCol ? Sheet.key(r, $0) : nil }
                     })
             }
+            edited[si] = edited[si].map(moved)
+            formattedCells[si] = formattedCells[si].map(moved)
+            recalculatedCells[si] = recalculatedCells[si].map(moved)
             if var lay = layoutEdits[si] {
-                if op.isRowOp { lay.rows = Set(lay.rows.compactMap(op.map)) } else { lay.cols = Set(lay.cols.compactMap(op.map)) }
+                if op.isRowOp {
+                    lay.rows = Set(lay.rows.compactMap(op.map)); lay.rowVisibility = Set(lay.rowVisibility.compactMap(op.map))
+                } else {
+                    lay.cols = Set(lay.cols.compactMap(op.map)); lay.columnVisibility = Set(lay.columnVisibility.compactMap(op.map))
+                }
                 layoutEdits[si] = lay
             }
             // Inserted cells that carry formatting must be written out to keep it.
@@ -125,6 +174,7 @@ public struct SpreadsheetDocument: Sendable {
         }
         for i in workbook.sheets.indices where !workbook.sheets[i].formulas.isEmpty {
             edited[i, default: []].formUnion(workbook.sheets[i].formulas.keys)
+            workbook.sheets[i].sharedGroups = [:]
         }
         recalculate()
     }
@@ -178,6 +228,19 @@ public struct SpreadsheetDocument: Sendable {
         return n
     }
 
+    /// Changes the leading sheet rows pinned by the pane, independently of the table header.
+    @discardableResult
+    public mutating func setFrozenRows(_ rows: Int, sheet si: Int, persist: Bool = true) -> Bool {
+        guard workbook.sheets.indices.contains(si), !workbook.sheets[si].isChartSheet,
+            (0...FormulaRefs.maxRow).contains(rows),
+            !workbook.sheets[si].hasSheetView || workbook.sheets[si].frozenRows != rows
+        else { return false }
+        workbook.sheets[si].hasSheetView = true
+        workbook.sheets[si].frozenRows = rows
+        if persist && workbook.csv == nil { layoutEdits[si, default: SheetLayoutEdits()].freezeRowsChanged = true }
+        return true
+    }
+
     // MARK: Sizes
 
     /// Sets a column width (Excel character units). With `persist` false (or in a text file,
@@ -192,6 +255,18 @@ public struct SpreadsheetDocument: Sendable {
         workbook.sheets[si].rowHeights[r] = points
         workbook.sheets[si].customHeightRows.insert(r)
         if persist && workbook.csv == nil { layoutEdits[si, default: SheetLayoutEdits()].rows.insert(r) }
+    }
+
+    public mutating func setVisibility(sheet si: Int, rows: Set<Int>, cols: Set<Int>, hidden: Bool) {
+        if hidden {
+            workbook.sheets[si].hiddenRows.formUnion(rows)
+            workbook.sheets[si].hiddenColumns.formUnion(cols)
+        } else {
+            workbook.sheets[si].hiddenRows.subtract(rows)
+            workbook.sheets[si].hiddenColumns.subtract(cols)
+        }
+        layoutEdits[si, default: SheetLayoutEdits()].rowVisibility.formUnion(rows)
+        layoutEdits[si, default: SheetLayoutEdits()].columnVisibility.formUnion(cols)
     }
 
     // MARK: Saving
@@ -212,9 +287,10 @@ public struct SpreadsheetDocument: Sendable {
             return try CSVWriter.write(rows: workbook.sheets[si].rows, format: fmt, to: dest)
         }
         if let base {
-            try XLSXPatcher.save(
+            try XLSXPatcher.saveEdits(
                 base: base, to: dest, workbook: workbook, edited: edited, structure: structure,
-                layout: layoutEdits, mergesChanged: mergesChanged)
+                layout: layoutEdits, mergesChanged: mergesChanged, formatted: formattedCells, derived: derivedFormats, recalculated: recalculatedCells,
+                formulaRemoved: formulaRemoved, addedSheets: addedSheets, renamedSheets: renamedSheets)
         } else {
             try XLSXWriter.write(sheets: workbook.sheets.map { (name: $0.name, rows: $0.rows, formulas: $0.formulas) }, to: dest)
         }

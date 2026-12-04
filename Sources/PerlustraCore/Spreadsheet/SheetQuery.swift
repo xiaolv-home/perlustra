@@ -103,29 +103,32 @@ public struct SheetQuery: Sendable, Equatable {
     public var isFiltered: Bool { !filters.isEmpty || !hiddenRows.isEmpty }
 
     public func visibleRows(in sheet: Sheet) -> [Int] {
-        guard sheet.rows.count > firstDataRow else { return [] }
-        var rows = Array(firstDataRow..<sheet.rows.count).filter { r in
+        var rows = Array(min(firstDataRow, sheet.rows.count)..<sheet.rows.count).filter { r in
             !hiddenRows.contains(r) && filters.allSatisfy { $0.value.matches(sheet.cell(r, $0.key)) }
         }
         if let c = sortColumn {
-            let keyed = rows.map { (r: $0, v: sheet.cell($0, c)) }
-            rows = keyed.sorted { a, b in
-                // Blanks always last; numbers before text; stable by row index.
-                if a.v.isEmpty != b.v.isEmpty { return !a.v.isEmpty }
-                let x = a.v.number, y = b.v.number
-                // Numbers before text regardless of direction; direction applies within a type.
-                if (x == nil) != (y == nil) { return x != nil }
-                var cmp: ComparisonResult
-                if let x, let y {
-                    cmp = x < y ? .orderedAscending : (x > y ? .orderedDescending : .orderedSame)
-                } else {
-                    cmp = a.v.display.compare(b.v.display, options: [.caseInsensitive, .numeric], locale: Locale(identifier: "zh_CN"))
-                }
-                if cmp == .orderedSame { return a.r < b.r }
-                return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
-            }.map(\.r)
+            rows = Self.sortedRows(rows, in: sheet, column: c, ascending: ascending)
         }
         return pinnedRows.filter { !hiddenRows.contains($0) && $0 < sheet.rows.count } + rows
+    }
+
+    public static func sortedRows(_ rows: [Int], in sheet: Sheet, column c: Int, ascending: Bool) -> [Int] {
+        let keyed = rows.map { (r: $0, v: sheet.cell($0, c)) }
+        return keyed.sorted { a, b in
+            // Blanks always last; numbers before text; stable by row index.
+            if a.v.isEmpty != b.v.isEmpty { return !a.v.isEmpty }
+            let x = a.v.number, y = b.v.number
+            // Numbers before text regardless of direction; direction applies within a type.
+            if (x == nil) != (y == nil) { return x != nil }
+            var cmp: ComparisonResult
+            if let x, let y {
+                cmp = x < y ? .orderedAscending : (x > y ? .orderedDescending : .orderedSame)
+            } else {
+                cmp = a.v.display.compare(b.v.display, options: [.caseInsensitive, .numeric], locale: Locale(identifier: "zh_CN"))
+            }
+            if cmp == .orderedSame { return a.r < b.r }
+            return ascending ? cmp == .orderedAscending : cmp == .orderedDescending
+        }.map(\.r)
     }
 
     /// Distinct display values of a column (for the filter list), most frequent first.
@@ -146,21 +149,23 @@ public struct SelectionStats: Sendable, Equatable {
     public var max: Double?
     public var average: Double? { numeric > 0 ? sum / Double(numeric) : nil }
 
-    public init(_ values: [CellValue]) {
-        cells = values.count
-        for v in values {
-            if !v.isEmpty { nonEmpty += 1 }
-            let n: Double?
-            switch v {
-            case .number(let d), .date(let d): n = d
-            case .text(let t): n = CellValue.parseNumber(t)
-            default: n = nil
-            }
-            guard let n else { continue }
-            numeric += 1
-            sum += n
-            min = Swift.min(min ?? n, n)
-            max = Swift.max(max ?? n, n)
+    public init(_ values: [CellValue] = []) {
+        for value in values { append(value) }
+    }
+
+    public mutating func append(_ value: CellValue) {
+        cells += 1
+        if !value.isEmpty { nonEmpty += 1 }
+        let number: Double?
+        switch value {
+        case .number(let d), .date(let d): number = d
+        case .text(let text): number = CellValue.parseNumber(text)
+        default: number = nil
         }
+        guard let number else { return }
+        numeric += 1
+        sum += number
+        min = Swift.min(min ?? number, number)
+        max = Swift.max(max ?? number, number)
     }
 }

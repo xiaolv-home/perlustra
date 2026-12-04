@@ -1,14 +1,27 @@
 import AppKit
 import PerlustraCore
 
-/// Sorting, filtering and hiding. These only change what is shown, never the file, and each can be
+/// Sorting and filtering change the view. Hiding in Excel edit mode also changes the document. Each can be
 /// undone. Rows move whole: the view is a list of sheet rows, so a row's cells cannot part company.
 extension SpreadsheetRenderer {
     private func changeView(_ name: String, resetSelection: Bool = false, _ change: (inout SheetQuery) -> Void) {
+        endEditing(commit: true)
         var changed = query
         change(&changed)
         guard changed != query else { return }
-        rememberView(query, sheet: sheetIndex, name: name)
+        if canFormat && (query.hiddenRows != changed.hiddenRows || query.hiddenColumns != changed.hiddenColumns) {
+            let before = snapshot()
+            doc.setVisibility(
+                sheet: sheetIndex, rows: changed.hiddenRows.subtracting(query.hiddenRows), cols: changed.hiddenColumns.subtracting(query.hiddenColumns),
+                hidden: true)
+            doc.setVisibility(
+                sheet: sheetIndex, rows: query.hiddenRows.subtracting(changed.hiddenRows), cols: query.hiddenColumns.subtracting(changed.hiddenColumns),
+                hidden: false)
+            registerUndo(restoring: before, name: name)
+            markDirty()
+        } else {
+            rememberView(query, sheet: sheetIndex, name: name)
+        }
         query = changed
         reloadSheet(resetSelection: resetSelection)
     }
@@ -58,7 +71,7 @@ extension SpreadsheetRenderer {
     }
 
     func hideSelectedRows() {
-        let rows = rects.flatMap { rect in (rect.r0...rect.r1).filter { $0 < visible.count }.map { visible[$0] } }
+        let rows = selectedRows
         changeView("隐藏行", resetSelection: true) { $0.hiddenRows.formUnion(rows) }
     }
 
@@ -66,10 +79,10 @@ extension SpreadsheetRenderer {
         changeView("隐藏列") { $0.hiddenColumns.formUnion(cols) }
     }
 
-    func unhideAll() {
+    func unhideAll(rows: Bool = true, columns: Bool = true) {
         changeView("显示隐藏的行和列") { q in
-            q.hiddenRows = []
-            q.hiddenColumns = []
+            if rows { q.hiddenRows = [] }
+            if columns { q.hiddenColumns = [] }
         }
     }
 

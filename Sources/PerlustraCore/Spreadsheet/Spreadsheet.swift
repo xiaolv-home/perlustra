@@ -64,8 +64,21 @@ public enum CellValue: Sendable, Equatable {
         guard !t.isEmpty else { return nil }
         var percent = false
         if t.hasSuffix("%") { percent = true; t.removeLast() }
-        t = t.replacingOccurrences(of: ",", with: "")
-        if t.hasPrefix("¥") || t.hasPrefix("$") || t.hasPrefix("￥") { t.removeFirst() }
+        if t.hasPrefix("¥") || t.hasPrefix("$") || t.hasPrefix("￥") {
+            t.removeFirst()
+            t = t.trimmingCharacters(in: .whitespaces)
+        }
+        if t.contains(",") {
+            let integer = t.prefix { $0 != "." && $0 != "e" && $0 != "E" }
+            let digits = (integer.first == "-" || integer.first == "+") ? integer.dropFirst() : integer
+            let groups = digits.split(separator: ",", omittingEmptySubsequences: false)
+            guard let first = groups.first, (1...3).contains(first.count),
+                groups.dropFirst().allSatisfy({ $0.count == 3 }),
+                groups.allSatisfy({ $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+                !t.dropFirst(integer.count).contains(",")
+            else { return nil }
+            t = t.replacingOccurrences(of: ",", with: "")
+        }
         guard let first = t.first, first.isNumber || first == "-" || first == "+" || first == "." else { return nil }
         guard let d = Double(t), d.isFinite else { return nil }
         return percent ? d / 100 : d
@@ -92,8 +105,21 @@ public enum CellValue: Sendable, Equatable {
     /// Parses common date spellings ("2026-10-23", "2026/10/23", "2026年10月23日", with time) to a serial.
     public static func parseDate(_ s: String) -> Double? {
         let t = s.trimmingCharacters(in: .whitespaces)
-        guard t.count >= 6, t.first?.isNumber == true else { return nil }
-        for fmt in ["yyyy-MM-dd", "yyyy/M/d", "yyyy-M-d", "yyyy年M月d日", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/M/d H:mm", "yyyy.M.d"] {
+        guard t.first?.isNumber == true else { return nil }
+        if t.contains(":"), !t.contains(where: { $0 == " " || $0 == "-" || $0 == "/" }) {
+            let parts = t.split(separator: ":", omittingEmptySubsequences: false)
+            guard (2...3).contains(parts.count), let hour = Int(parts[0]), (0..<24).contains(hour),
+                let minute = Int(parts[1]), (0..<60).contains(minute)
+            else { return nil }
+            let second = parts.count == 3 ? Double(parts[2]) : 0
+            guard let second, (0..<60).contains(second) else { return nil }
+            return (Double(hour * 3600 + minute * 60) + second) / 86400
+        }
+        guard t.count >= 6 else { return nil }
+        for fmt in [
+            "yyyy-MM-dd", "yyyy/M/d", "yyyy-M-d", "yyyy年M月d日", "yyyy-MM-dd HH:mm:ss.SSS", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/M/d H:mm",
+            "yyyy.M.d",
+        ] {
             let f = DateFormatter()
             f.timeZone = TimeZone(identifier: "UTC")
             f.locale = Locale(identifier: "en_US_POSIX")
@@ -107,8 +133,18 @@ public enum CellValue: Sendable, Equatable {
     /// Text used when editing a cell (raw, not number-formatted).
     public var editText: String {
         switch self {
-        case .number(let d): return CellValue.format(d)
-        case .date(let d): return CellValue.formatDate(d)
+        case .number(let d):
+            let raw = String(d)
+            return raw.hasSuffix(".0") ? String(raw.dropLast(2)) : raw
+        case .date(let d):
+            if d == d.rounded(.down) { return CellValue.formatDate(d) }
+            let f = DateFormatter()
+            f.timeZone = TimeZone(identifier: "UTC")
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = (d >= 0 && d < 1) ? "HH:mm:ss" : "yyyy-MM-dd HH:mm:ss"
+            let seconds = d * 86400
+            if abs(seconds - seconds.rounded()) > 0.0005 { f.dateFormat += ".SSS" }
+            return f.string(from: Self.dateFromSerial(d))
         default: return display
         }
     }
@@ -126,9 +162,17 @@ public struct Sheet: Sendable {
     public var rows: [[CellValue]]
     /// Original formulas keyed by "row,col" (0-based), shown read-only in the formula bar.
     public var formulas: [Int: String] = [:]
+    var sharedGroups: [Int: String] = [:]
     public var columnCount: Int
     /// Cell key → index into `Workbook.styles` (only non-default styles are stored).
     public var styleIDs: [Int: Int] = [:]
+    var rowStyleIDs: [Int: Int] = [:]
+    var columnStyleIDs: [Int: Int] = [:]
+
+    public func styleID(row: Int, column: Int) -> Int {
+        styleIDs[Self.key(row, column)] ?? rowStyleIDs[row] ?? columnStyleIDs[column] ?? 0
+    }
+
     /// Excel column widths in character units, and row heights in points.
     public var columnWidths: [Int: Double] = [:]
     public var rowHeights: [Int: Double] = [:]
@@ -139,6 +183,8 @@ public struct Sheet: Sendable {
     public var merges: [MergeRange] = []
     public var hiddenRows: Set<Int> = []
     public var hiddenColumns: Set<Int> = []
+    /// An explicit sheet view can also declare no frozen rows.
+    public var hasSheetView = false
     public var frozenRows = 0
     public var frozenColumns = 0
     public var showGridLines = true
@@ -203,6 +249,7 @@ public struct Sheet: Sendable {
         for ch in letters.uppercased() {
             guard let a = ch.asciiValue, a >= 65, a <= 90 else { return nil }
             v = v * 26 + Int(a - 64)
+            if v > FormulaRefs.maxCol + 1 { return nil }
         }
         return v > 0 ? v - 1 : nil
     }
@@ -232,10 +279,12 @@ public struct Workbook: Sendable {
     public var csv: CSVFormat?
     /// The sheet the file opens on (Excel's active tab).
     public var activeSheet = 0
+    public var structureLocked = false
     public init(sheets: [Sheet], source: String) { self.sheets = sheets; self.source = source }
 
     public func style(_ sheet: Int, _ r: Int, _ c: Int) -> CellStyle? {
-        guard let id = sheets[sheet].styleIDs[Sheet.key(r, c)], id > 0, id < styles.count else { return nil }
+        let id = sheets[sheet].styleID(row: r, column: c)
+        guard id > 0, styles.indices.contains(id) else { return nil }
         return styles[id]
     }
 
