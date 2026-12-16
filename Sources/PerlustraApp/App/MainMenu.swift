@@ -110,7 +110,7 @@ enum MainMenu {
         format(fmt, "有序列表", "orderedList", "o", [.command, .option])
         format(fmt, "无序列表", "bulletList", "u", [.command, .option])
         format(fmt, "任务列表", "taskList", "x", [.command, .option])
-        format(fmt, "表格", "table", "t", [.command, .option])
+        format(fmt, "插入表格…", "table", "t", [.command, .option])
         format(fmt, "分割线", "rule", "-", [.command, .option])
         format(fmt, "增加缩进", "indent", "]")
         format(fmt, "减少缩进", "outdent", "[")

@@ -3,6 +3,10 @@
 (function () {
   "use strict";
 
+  document.addEventListener("DOMContentLoaded", () => {
+    window.installMarkdownTableCopy(() => document.getElementById("doc"));
+  });
+
   function mathPlugin(md) {
     // $$…$$ blocks
     md.block.ruler.after("blockquote", "math_block", function (state, start, end, silent) {

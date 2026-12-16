@@ -17,7 +17,7 @@ struct StatusStrip: View {
                 slug(Fmt.bytes(f.size))
                 if !model.statusText.isEmpty {
                     sep
-                    slug(model.statusText).lineLimit(1).truncationMode(.middle)
+                    slug(model.statusText).lineLimit(1).truncationMode(.middle).help(model.statusText)
                 }
                 Spacer(minLength: 10)
                 if model.controlsPlacement == .strip, let c = model.controls {
@@ -46,21 +46,21 @@ struct StatusStrip: View {
                 ColorBar(category: .other)
             }
         }
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 16)
+        .foregroundStyle(Theme.secondaryInk)
+        .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: Theme.stage))
     }
 
     private func slug(_ s: String, strong: Bool = false) -> Text {
         Text(s)
-            .font(.system(size: 10, weight: strong ? .semibold : .regular))
-            .tracking(0.9)
-            .foregroundColor(strong ? .primary.opacity(0.75) : nil)
+            .font(.system(size: 11, weight: strong ? .semibold : .regular))
+            .tracking(0.18)
+            .foregroundColor(strong ? Color(nsColor: Theme.ink) : Theme.secondaryInk)
     }
 
     private var sep: some View {
-        Rectangle().fill(Color.primary.opacity(0.2)).frame(width: 0.75, height: 9).padding(.horizontal, 9)
+        Rectangle().fill(Theme.outline).frame(width: 1, height: 11).padding(.horizontal, 9)
     }
 }
 
@@ -113,11 +113,11 @@ struct BannerOverlay: View {
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.regularMaterial))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(color(n.style).opacity(0.35), lineWidth: 0.75))
                 .shadow(color: .black.opacity(0.15), radius: 10, y: 4)
-                .transition(.move(edge: .top).combined(with: .opacity))
+                .transition(.opacity)
                 .id(n.id)
             }
         }
-        .animation(.spring(duration: 0.3), value: model.notice?.id)
+        .animation(TabList.motion, value: model.notice?.id)
     }
 
     func icon(_ s: NoticeStyle) -> String {
@@ -168,12 +168,12 @@ struct LoadingOverlay: View {
         }
         .frame(maxWidth: .infinity, alignment: .top)
         .animation(.easeOut(duration: 0.2), value: visible && model.loading != nil)
-        .onChange(of: model.loading != nil) { _, isLoading in
+        .task(id: model.loading != nil) {
             visible = false
-            guard isLoading else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                if model.loading != nil { visible = true }
-            }
+            guard model.loading != nil else { return }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, model.loading != nil else { return }
+            visible = true
         }
     }
 }

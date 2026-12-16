@@ -88,63 +88,8 @@ extension SpreadsheetRenderer {
             formulaText = ""
         }
         resultText = ""
-        let ranges = statisticRanges()
-        let deferStats = grid.isTrackingSelection && isLargeSelection(ranges)
-        stats = deferStats ? SelectionStats() : selectionStats(in: ranges)
+        updateStatistics(tracking: grid.isTrackingSelection)
         host?.rendererDidUpdate()
-    }
-
-    func gridSelectionTrackingEnded() {
-        let ranges = statisticRanges()
-        guard isLargeSelection(ranges) else { return }
-        stats = selectionStats(in: ranges)
-        host?.rendererDidUpdate()
-    }
-
-    private struct StatisticRange {
-        let rect: GridRect
-        let rows: Range<Int>
-        let columns: Range<Int>
-    }
-
-    private func statisticRanges() -> [StatisticRange] {
-        // A selected merged area counts as the one cell it shows.
-        let counted = rects.count == 1 && mergeArea(row: active.row, col: active.col)?.area == rects[0] ? [GridRect(active, active)] : rects
-        return counted.map { rect in
-            StatisticRange(
-                rect: rect, rows: (rect.r0..<(rect.r1 + 1)).clamped(to: visible.indices),
-                columns: layout.columnPositions(from: rect.c0, through: rect.c1))
-        }
-    }
-
-    private func isLargeSelection(_ ranges: [StatisticRange]) -> Bool {
-        // Keep live summaries for small selections. A full column can contain up to one
-        // million cells, so scanning it on every mouse move would stall drag and autoscroll.
-        ranges.reduce(0) { $0 + $1.rows.count * $1.columns.count } > 10_000
-    }
-
-    private func selectionStats(in ranges: [StatisticRange]) -> SelectionStats {
-        let sheet = self.sheet
-        let columns = layout.cols
-        let hasMerges = !mergeViews.isEmpty
-        let hasMultipleRanges = ranges.count > 1
-        var stats = SelectionStats()
-        var seen = Set<Int>()
-        for range in ranges where !range.columns.isEmpty {
-            let skipsPartialMerges = hasMerges && range.rect.kind != .cells
-            for viewRow in range.rows {
-                let row = visible[viewRow]
-                let values = sheet.rows.indices.contains(row) ? sheet.rows[row] : []
-                for i in range.columns {
-                    let col = columns[i]
-                    if skipsPartialMerges && !selectionContainsCell(row: viewRow, col: col, in: range.rect) { continue }
-                    if hasMultipleRanges && !seen.insert(Sheet.key(row, col)).inserted { continue }
-                    stats.append(col < values.count ? values[col] : .empty)
-                    if stats.cells == 2_000_000 { return stats }
-                }
-            }
-        }
-        return stats
     }
 
     func fmt(_ d: Double) -> String {
@@ -155,10 +100,12 @@ extension SpreadsheetRenderer {
     }
 
     func copyStats() {
+        guard statsJob == nil else { return }
         var parts = ["计数 \(stats.nonEmpty)"]
         if stats.numeric > 0 {
             parts += ["求和 \(fmt(stats.sum))", "平均 \(fmt(stats.average ?? 0))", "最小 \(fmt(stats.min ?? 0))", "最大 \(fmt(stats.max ?? 0))"]
         }
+        if statsLimited { parts.insert("仅统计前 200 万格", at: 0) }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(parts.joined(separator: "  "), forType: .string)
     }

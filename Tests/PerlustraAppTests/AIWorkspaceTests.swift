@@ -38,6 +38,18 @@ struct AIWorkspaceTests {
         #expect(workspace.opened.map(\.lastPathComponent) == ["a.txt"])
     }
 
+    @Test("用户指令替换默认原则，当前模型身份仍随请求提供")
+    func customizedInstructions() {
+        let endpoint = AIEndpoint(proto: .openAI, baseURL: URL(string: "http://127.0.0.1:1234/v1")!, model: "fixture-model")
+        let baseline = AISession.systemPrompt(skills: [], endpoint: endpoint, host: "本机")
+        #expect(baseline.contains(AISession.defaultInstructions))
+        let custom = AISession.systemPrompt(skills: [], endpoint: endpoint, host: "本机", instructions: "  请先给结论。  ")
+        #expect(custom.hasSuffix("\n\n请先给结论。"))
+        #expect(custom.contains("fixture-model"))
+        #expect(!custom.contains(AISession.defaultInstructions))
+        #expect(AISession.systemPrompt(skills: [], endpoint: endpoint, host: "本机", instructions: "  ") == baseline)
+    }
+
     @Test("没有窗口时报错，不会崩")
     func noWindow() async throws {
         let folder = FileManager.default.temporaryDirectory

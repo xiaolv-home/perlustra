@@ -127,6 +127,12 @@ final class PerlustraSchemeHandler: NSObject, WKURLSchemeHandler {
 
 /// Web view that never accepts drops (the window handles them) and never opens new windows.
 final class PerlustraWebView: WKWebView {
+    var acceptsInactiveClicks = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        acceptsInactiveClicks || super.acceptsFirstMouse(for: event)
+    }
+
     /// The Markdown writer takes pictures dropped into the text; every other page leaves drops
     /// to the window (which opens the file).
     var acceptsFileDrops = false {

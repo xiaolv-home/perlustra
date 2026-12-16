@@ -12,7 +12,13 @@ struct LoadingState {
 @MainActor
 final class ViewerModel: ObservableObject, RenderHost, Identifiable {
     nonisolated var id: ObjectIdentifier { ObjectIdentifier(self) }
-    @Published private(set) var file: FileContext?
+    let tab = TabSummary()
+    @Published private(set) var file: FileContext? {
+        didSet {
+            tab.file = file
+            if tab.dirty { tab.dirty = false }
+        }
+    }
     @Published private(set) var engine: String = ""
     @Published private(set) var loading: LoadingState?
     @Published var notice: Notice?
@@ -196,7 +202,7 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
             requestFallback(from: r, reason: "界面异常：\(reason ?? "未知")")
             return
         }
-        if let fr = r.initialFirstResponder { window?.makeFirstResponder(fr) } else { window?.makeFirstResponder(view) }
+        if isCurrent { window?.makeFirstResponder(r.initialFirstResponder ?? view) }
         rendererDidUpdate()
         // Showing a file another way is routine and says so in 简介; a banner only when what is
         // on screen is raw content of a damaged file, so the gibberish has an explanation.
@@ -240,6 +246,8 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
 
     func close() {
         let closingURL = file?.url
+        siblings = []
+        siblingIndex = nil
         loadGeneration += 1
         loadTask?.cancel()
         teardownRenderer()
@@ -285,7 +293,9 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
 
     func rendererDidUpdate() {
         guard let r = renderer else { return }
-        if isCurrent, let w = window, w.isDocumentEdited != r.hasUnsavedChanges { w.isDocumentEdited = r.hasUnsavedChanges }
+        let dirty = r.hasUnsavedChanges
+        if tab.dirty != dirty { tab.dirty = dirty }
+        if isCurrent, let w = window, w.isDocumentEdited != dirty { w.isDocumentEdited = dirty }
         // Everything showing a model redraws at each assignment, so only real changes are made.
         let sections = r.infoSections + openingNotes(r)
         if !InfoSection.sameContent(infoSections, sections) { infoSections = sections }
@@ -310,30 +320,25 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
     func refreshSiblings(for url: URL) {
         let dir = url.deletingLastPathComponent()
         let showHidden = AppSettings.shared.showHiddenSiblings
-        Task { [weak self] in
-            let list = await Task.detached(priority: .utility) { () -> [URL] in
-                ViewerModel.listSiblings(in: dir, showHidden: showHidden)
-            }.value
-            guard let self, self.file?.url == url else { return }
+        let current = loadGeneration
+        Task { [weak self, weak browser] in
+            let list: [URL]
+            if let files = await browser?.files(in: dir, showHidden: showHidden), files.contains(url) {
+                list = files
+            } else {
+                guard self?.loadGeneration == current else { return }
+                list = await Task.detached(priority: .utility) {
+                    ViewerModel.listSiblings(in: dir, showHidden: showHidden)
+                }.value
+            }
+            guard let self, current == self.loadGeneration, self.file?.url == url else { return }
             self.siblings = list
             self.siblingIndex = list.firstIndex(of: url)
         }
     }
 
     nonisolated static func listSiblings(in dir: URL, showHidden: Bool) -> [URL] {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isHiddenKey]
-        guard
-            let items = try? FileManager.default.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: keys,
-                options: showHidden ? [] : [.skipsHiddenFiles])
-        else { return [] }
-        return items.filter { u in
-            let rv = try? u.resourceValues(forKeys: Set(keys))
-            if rv?.isDirectory == true { return rv?.isPackage == true }
-            return true
-        }
-        .map { $0.standardizedFileURL }
-        .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        FolderBrowser.list(dir, showHidden: showHidden).compactMap { $0.isFolder ? nil : $0.url }
     }
 
     /// Opens a file in a tab of its own (or switches to it when already open).

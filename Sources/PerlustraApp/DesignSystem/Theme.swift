@@ -53,7 +53,7 @@ final class SurfaceView: NSView {
 /// with crop marks; colour is used like a spot ink, sparingly.
 enum Theme {
     // Surfaces
-    static let stage = NSColor.dynamic(light: 0xE6E3DD, dark: 0x19191C)
+    static let stage = NSColor.dynamic(light: 0xE6E3DD, dark: 0x1B1C1F)
     static let stageDot = NSColor.dynamic(light: 0x000000, dark: 0xFFFFFF, alpha: 0.06)
     static let surface = NSColor.dynamic(light: 0xFCFBF8, dark: 0x111113)
     /// The sidebar: on black it is solid, because the system's translucent material would let the
@@ -61,19 +61,23 @@ enum Theme {
     static let sidebarFill = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(hex: 0x111113) : .clear
     }
-    static let surfaceRaised = NSColor.dynamic(light: 0xFFFFFF, dark: 0x222226)
+    static let surfaceRaised = NSColor.dynamic(light: 0xFFFFFF, dark: 0x26272B)
     /// The paper a document is printed on.
     static let sheet = NSColor.dynamic(light: 0xFCFBF8, dark: 0x050506)
     static let codeBackground = sheet
-    static let ink = NSColor.dynamic(light: 0x1E1D1B, dark: 0xF2EEE6)
+    static let ink = NSColor.dynamic(light: 0x1E1D1B, dark: 0xF6F4EF)
+    static let secondaryInk = Color(nsColor: .dynamic(light: 0x585854, dark: 0xC1C2C7))
+    static let selectedInk = Color(nsColor: .dynamic(light: 0xA93913, dark: 0xFF996E))
+    static let hoverFill = Color.primary.opacity(0.065)
+    static let outline = Color(nsColor: hairline)
     static let hairline = NSColor.dynamic(light: 0x000000, dark: 0xFFFFFF, alpha: 0.14)
     static let cropMark = NSColor.dynamic(light: 0x000000, dark: 0xFFFFFF, alpha: 0.32)
-    static let gutterText = NSColor.dynamic(light: 0x000000, dark: 0xFFFFFF, alpha: 0.26)
+    static let gutterText = NSColor.dynamic(light: 0x000000, dark: 0xFFFFFF, alpha: 0.42)
 
     // Accent (the spot colour)
     static let emberNS = NSColor.dynamic(light: 0xD9481C, dark: 0xFF7A45)
     static let ember = Color(nsColor: emberNS)
-    static let emberSoft = Color(nsColor: NSColor.dynamic(light: 0xD9481C, dark: 0xFF7A45, alpha: 0.18))
+    static let emberSoft = Color(nsColor: NSColor.dynamic(light: 0xD9481C, dark: 0xFF7A45, alpha: 0.13))
     /// Second spot ink used for strings and literals.
     static let indigoNS = NSColor.dynamic(light: 0x2F4FA8, dark: 0xA6E37A)
 

@@ -18,3 +18,5 @@ if [[ "${1:-}" == "--visual" ]]; then
 fi
 echo "== 渲染器端到端"
 python3 scripts/verify-renderers.py | tail -1
+echo "== 编辑保存回读"
+python3 scripts/verify-edits.py

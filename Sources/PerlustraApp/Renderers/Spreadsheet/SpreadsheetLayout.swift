@@ -1,13 +1,6 @@
 import AppKit
 import PerlustraCore
 
-/// A merged range as laid out on screen (view rows).
-struct MergeView {
-    var m: MergeRange
-    var vr0: Int
-    var vr1: Int
-}
-
 /// Base sizes before zoom, in Excel's on-screen pixel units (column width chars × 7 + 5,
 /// row height points × 4/3) so proportions match the original.
 enum SheetMetrics {
@@ -127,28 +120,41 @@ extension SpreadsheetRenderer {
 
     func rebuildMerges() {
         mergeTopLeft = [:]
-        mergeCovered = []
+        var views: [MergeView] = []
         for m in sheet.merges where (m.r1 - m.r0 + 1) * (m.c1 - m.c0 + 1) <= 200_000 {
             mergeTopLeft[Sheet.key(m.r0, m.c0)] = m
-            for r in m.r0...m.r1 { for c in m.c0...m.c1 where !(r == m.r0 && c == m.c0) { mergeCovered.insert(Sheet.key(r, c)) } }
+            views.append(MergeView(m: m, vr0: m.r0, vr1: m.r1))
         }
+        mergeCovered = MergeIndex(views)
     }
 
     /// Merges whose rows sit together on screen are drawn as one area; when sorting or
     /// filtering scatters them, the top-left cell is drawn on its own.
     func rebuildMergeViews() {
-        mergeViews = []
+        var views: [MergeView] = []
         activeMerges = [:]
-        for m in sheet.merges where mergeTopLeft[Sheet.key(m.r0, m.c0)] != nil {
-            let vrs = (m.r0...m.r1).compactMap { viewRow(ofSheetRow: $0) }
-            guard let a = vrs.first, let b = vrs.last, b - a == vrs.count - 1 else { continue }
-            mergeViews.append(MergeView(m: m, vr0: a, vr1: b))
-            activeMerges[Sheet.key(m.r0, m.c0)] = mergeViews.count - 1
+        for entry in mergeCovered.entries {
+            let m = entry.m
+            guard let start = viewRow(ofSheetRow: m.r0) else { continue }
+            var end = start
+            var contiguous = true
+            if m.r0 < m.r1 {
+                for row in (m.r0 + 1)...m.r1 {
+                    guard let next = viewRow(ofSheetRow: row) else { continue }
+                    if next != end + 1 { contiguous = false; break }
+                    end = next
+                }
+            }
+            if contiguous { views.append(MergeView(m: m, vr0: start, vr1: end)) }
+        }
+        visibleMerges = MergeIndex(views)
+        for (i, entry) in mergeViews.enumerated() {
+            activeMerges[Sheet.key(entry.m.r0, entry.m.c0)] = i
         }
     }
 
     func mergeRect(_ mv: MergeView) -> NSRect? {
-        layout.rect(GridRect(GridPoint(row: mv.vr0, col: mv.m.c0), GridPoint(row: mv.vr1, col: mv.m.c1)))
+        layout.rect(mv.area)
     }
 
     /// Grid rectangle of a cell, widened to its merged area when it is a merge's top-left.
@@ -165,7 +171,7 @@ extension SpreadsheetRenderer {
         var changed = true
         while changed {
             changed = false
-            for mv in mergeViews where mv.vr0 <= g.r1 && mv.vr1 >= g.r0 && mv.m.c0 <= g.c1 && mv.m.c1 >= g.c0 {
+            for mv in visibleMerges.candidates(g.r0..<(g.r1 + 1)) where mv.vr0 <= g.r1 && mv.vr1 >= g.r0 && mv.m.c0 <= g.c1 && mv.m.c1 >= g.c0 {
                 if mv.vr0 < g.r0 { g.r0 = mv.vr0; changed = true }
                 if mv.vr1 > g.r1 { g.r1 = mv.vr1; changed = true }
                 if mv.m.c0 < g.c0 { g.c0 = mv.m.c0; changed = true }
@@ -180,11 +186,7 @@ extension SpreadsheetRenderer {
     /// The merged range a cell belongs to, as its top-left point and the whole area (view rows).
     func mergeArea(row: Int, col: Int) -> (topLeft: GridPoint, area: GridRect)? {
         guard row >= 0, row < visible.count else { return nil }
-        let key = Sheet.key(visible[row], col)
-        guard mergeCovered.contains(key) || activeMerges[key] != nil else { return nil }
-        let sr = visible[row]
-        guard let mv = mergeViews.first(where: { $0.m.r0 <= sr && sr <= $0.m.r1 && $0.m.c0 <= col && col <= $0.m.c1 }) else { return nil }
-        let tl = GridPoint(row: mv.vr0, col: mv.m.c0)
-        return (tl, GridRect(tl, GridPoint(row: mv.vr1, col: mv.m.c1)))
+        guard let mv = visibleMerges.at(row: row, col: col) else { return nil }
+        return (GridPoint(row: mv.vr0, col: mv.m.c0), mv.area)
     }
 }

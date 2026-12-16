@@ -1,46 +1,6 @@
 import AppKit
-import Darwin
 import UniformTypeIdentifiers
 import PerlustraCore
-
-/// Use inode identity for replacements and ctime for writes that preserve the modification date.
-struct SpreadsheetFileVersion: Equatable, Sendable {
-    private let fileNumber: ino_t
-    private let volume: dev_t
-    private let size: off_t
-    private let modifiedSeconds: Int
-    private let modifiedNanoseconds: Int
-    private let changedSeconds: Int
-    private let changedNanoseconds: Int
-
-    init?(at url: URL) {
-        guard let version = try? Self.read(at: url.resolvingSymlinksInPath()) else { return nil }
-        self = version
-    }
-
-    private init(_ status: stat) {
-        fileNumber = status.st_ino
-        volume = status.st_dev
-        size = status.st_size
-        modifiedSeconds = status.st_mtimespec.tv_sec
-        modifiedNanoseconds = status.st_mtimespec.tv_nsec
-        changedSeconds = status.st_ctimespec.tv_sec
-        changedNanoseconds = status.st_ctimespec.tv_nsec
-    }
-
-    /// A missing destination can be created. A directory, dangling link, or unreadable path
-    /// must not be treated as missing.
-    fileprivate static func read(at url: URL) throws -> Self? {
-        var status = stat()
-        guard url.path.withCString({ Darwin.lstat($0, &status) }) == 0 else {
-            let code = errno
-            if code == ENOENT { return nil }
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [NSFilePathErrorKey: url.path])
-        }
-        guard status.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw SaveError("目标不是普通文件") }
-        return Self(status)
-    }
-}
 
 extension SpreadsheetRenderer {
     var canSaveInPlace: Bool {
@@ -93,9 +53,9 @@ extension SpreadsheetRenderer {
         // Replace the same file we compare versions against. The presented path can be a link
         // and its extension still identifies the intended format.
         let resolvedDest = dest.resolvingSymlinksInPath().standardizedFileURL
-        let destVersion: SpreadsheetFileVersion?
+        let destVersion: DocumentFileVersion?
         do {
-            destVersion = try SpreadsheetFileVersion.read(at: resolvedDest)
+            destVersion = try DocumentFileVersion.read(at: resolvedDest)
         } catch {
             editNotice("保存失败：\(error.localizedDescription)")
             completion?(false)
@@ -124,7 +84,7 @@ extension SpreadsheetRenderer {
             }
             do {
                 let sourceIsCurrent = {
-                    !checksSource || (self.sourceVersion != nil && SpreadsheetFileVersion(at: source) == self.sourceVersion)
+                    !checksSource || (self.sourceVersion != nil && DocumentFileVersion(at: source) == self.sourceVersion)
                 }
                 var prepared: PreparedSpreadsheetSave
                 repeat {
@@ -140,7 +100,7 @@ extension SpreadsheetRenderer {
                     if revision == self.documentRevision { break }
                 } while true
                 guard dest.resolvingSymlinksInPath().standardizedFileURL == resolvedDest,
-                    try SpreadsheetFileVersion.read(at: resolvedDest) == destVersion,
+                    try DocumentFileVersion.read(at: resolvedDest) == destVersion,
                     sourceIsCurrent()
                 else { throw SaveError("文件在保存过程中被修改，当前改动保留在表格中") }
                 try prepared.commit(replacingExistingFile: destVersion != nil)
@@ -149,7 +109,7 @@ extension SpreadsheetRenderer {
                 // Saving a copy during a close request doesn't change the current editor's base.
                 // If a later tab cancels closing, the current editor must retain all its patches.
                 if inPlace {
-                    self.sourceVersion = SpreadsheetFileVersion(at: resolvedDest)
+                    self.sourceVersion = DocumentFileVersion(at: resolvedDest)
                     self.markSaved()
                 } else if openCopy {
                     self.markSaved()

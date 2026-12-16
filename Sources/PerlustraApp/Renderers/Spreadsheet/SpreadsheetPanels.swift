@@ -14,7 +14,22 @@ struct FormulaBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            bar
+            GeometryReader { proxy in
+                let width = proxy.size.width
+                let minimum: CGFloat = r.searchInfo.isEmpty ? 520 : 660
+                ScrollViewReader { scroller in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        bar(width: max(minimum, width))
+                    }
+                    .onChange(of: r.focusSearch) { _, focus in
+                        guard focus else { return }
+                        if width < minimum { scroller.scrollTo("find", anchor: .trailing) }
+                        searchFocused = true
+                        r.focusSearch = false
+                    }
+                }
+            }
+            .frame(height: 38)
             if r.gridEditable { SpreadsheetEditBar(r: r) }
             if r.viewMode == 0, calcFocused || r.calcText.hasPrefix("="),
                 let ctx = FunctionCatalog.context(beforeCursor: r.normalizedCalc)
@@ -24,29 +39,29 @@ struct FormulaBar: View {
         }
     }
 
-    private var bar: some View {
-        HStack(spacing: 8) {
+    private func bar(width: CGFloat) -> some View {
+        HStack(spacing: width < 750 ? 5 : 8) {
             if r.viewMode == 1 {
                 Text("原样（系统预览，含图表、条件格式；只能看）· ⌘+ / ⌘− 缩放")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 Spacer()
                 Button("返回表格") { r.viewMode = 0 }.controlSize(.small)
             } else {
-                tools
+                tools(width: width)
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 7)
+        .padding(.horizontal, width < 750 ? 8 : 12)
+        .frame(width: width, height: 38)
         .background(Color(nsColor: Theme.sheet))
         .overlay(alignment: .bottom) { Rectangle().fill(Color(nsColor: Theme.hairline)).frame(height: 0.5) }
-        .onChange(of: r.focusSearch) { _, v in if v { searchFocused = true; r.focusSearch = false } }
     }
 
-    @ViewBuilder private var tools: some View {
+    @ViewBuilder private func tools(width: CGFloat) -> some View {
         TextField("A1", text: $addressInput)
             .textFieldStyle(.plain)
             .multilineTextAlignment(.center)
             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-            .frame(width: 76)
+            .frame(width: width < 750 ? 54 : 76)
             .padding(.vertical, 4)
             .background(RoundedRectangle(cornerRadius: 3).strokeBorder(Color.primary.opacity(0.15)))
             .accessibilityLabel("单元格地址")
@@ -64,14 +79,14 @@ struct FormulaBar: View {
                     addressInput = r.address
                 }
             }
-        Group {
+        HStack(spacing: 4) {
             if r.gridEditable {
                 TextField("单元格内容，回车写入", text: Binding(get: { r.formulaText }, set: r.updateFormulaInput))
                     .textFieldStyle(.plain)
                     .focused($cellFocused)
                     .disabled(!r.canEditActiveCell)
                     .onSubmit { r.commitFormulaBar() }
-                if r.formulaText.count > 24 {
+                if r.formulaText.prefix(25).count > 24 {
                     Button {
                         r.showActiveCellText()
                     } label: {
@@ -138,7 +153,40 @@ struct FormulaBar: View {
         .padding(.horizontal, 8).padding(.vertical, 4)
         .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(calcFocused ? 0.07 : 0.045)))
         .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(calcFocused ? Theme.ember.opacity(0.6) : Color.primary.opacity(0.1)))
-        .frame(minWidth: 220)
+        .frame(minWidth: width < 750 ? 128 : 220, maxWidth: .infinity)
+        if width >= (r.searchInfo.isEmpty ? 1020 : 1170) {
+            calculatorActions
+        } else {
+            Menu {
+                calculatorActions
+            } label: {
+                Label("计算选项", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+            .help("填入选区、引用其他文件、每行套用")
+        }
+        Rectangle().fill(Color.primary.opacity(0.12)).frame(width: 1, height: 16)
+
+        // Find, and the original preview.
+        Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(.secondary)
+        TextField("查找", text: $r.searchText)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12))
+            .frame(width: width < 750 ? 65 : 110)
+            .id("find")
+            .focused($searchFocused)
+            .onSubmit { r.runSearch(backwards: NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false) }
+            .help("回车：下一个 · ⇧回车：上一个")
+        if !r.searchInfo.isEmpty {
+            Text(r.searchInfo).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(Theme.secondaryInk).lineLimit(1).frame(maxWidth: 85).help(
+                r.searchInfo)
+            LensButton(symbol: "chevron.up", help: "上一个") { r.findNext(-1) }
+            LensButton(symbol: "chevron.down", help: "下一个") { r.findNext(1) }
+        }
+        LensButton(symbol: "eye", help: "原样：用系统预览看原文件（图表、条件格式等）；⌘U") { r.viewMode = 1 }
+    }
+
+    @ViewBuilder private var calculatorActions: some View {
         BarTextButton(title: "填入选区", symbol: "rectangle.dashed", help: "把表格里选中的区域（如 D2:D30）填进计算框") {
             r.insertSelectionReference(); calcFocused = true
         }
@@ -149,23 +197,6 @@ struct FormulaBar: View {
             r.fillComputedColumn()
         }
         .disabled(r.normalizedCalc.isEmpty)
-        Rectangle().fill(Color.primary.opacity(0.12)).frame(width: 1, height: 16)
-
-        // Find, and the original preview.
-        Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(.secondary)
-        TextField("查找", text: $r.searchText)
-            .textFieldStyle(.plain)
-            .font(.system(size: 12))
-            .frame(width: 110)
-            .focused($searchFocused)
-            .onSubmit { r.runSearch(backwards: NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false) }
-            .help("回车：下一个 · ⇧回车：上一个")
-        if !r.searchInfo.isEmpty {
-            Text(r.searchInfo).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary).fixedSize()
-            LensButton(symbol: "chevron.up", help: "上一个") { r.findNext(-1) }
-            LensButton(symbol: "chevron.down", help: "下一个") { r.findNext(1) }
-        }
-        LensButton(symbol: "eye", help: "原样：用系统预览看原文件（图表、条件格式等）；⌘U") { r.viewMode = 1 }
     }
 }
 
@@ -183,7 +214,7 @@ struct BarTextButton: View {
                 Image(systemName: symbol).font(.system(size: 10.5, weight: .medium))
                 Text(title).font(.system(size: 11.5))
             }
-            .foregroundStyle(enabled ? Color.primary.opacity(0.75) : Color.secondary.opacity(0.5))
+            .foregroundStyle(enabled ? Theme.secondaryInk : Color.secondary.opacity(0.5))
             .padding(.horizontal, 6).padding(.vertical, 3)
             .contentShape(Rectangle())
         }
@@ -234,15 +265,12 @@ struct SheetTabs: View {
             HStack(spacing: 5) {
                 if s.isHidden { Image(systemName: "eye.slash").font(.system(size: 9.5)) }
                 Text(s.name).font(.system(size: 11.5, weight: current ? .semibold : .regular)).italic(s.isHidden)
-                Text("\(s.rows.count)").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(.tertiary)
+                Text("\(s.rows.count)").font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.secondaryInk)
             }
-            .padding(.horizontal, 12).frame(height: 26)
-            .foregroundStyle(current ? Color.primary : Color.secondary)
+            .padding(.horizontal, 12).frame(height: 24)
+            .foregroundStyle(current ? Theme.selectedInk : Theme.secondaryInk)
             .opacity(s.isHidden && !current ? 0.7 : 1)
-            .background(current ? Color(nsColor: Theme.sheet) : Color.primary.opacity(0.04))
-            .overlay(alignment: .top) {
-                if current { Rectangle().fill(Theme.ember).frame(height: 2) }
-            }
+            .background(RoundedRectangle(cornerRadius: 4).fill(current ? Theme.emberSoft : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -50,7 +50,7 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
     @Published var saving = false
     var saveCallbacks: [(Bool) -> Void] = []
     var leavingAfterSave = false
-    var sourceVersion: SpreadsheetFileVersion?
+    var sourceVersion: DocumentFileVersion?
     var dirty: Bool { doc.hasChanges }
     var reportedUnsavedChanges = false
     lazy var clipboard = NSPasteboard.general
@@ -80,8 +80,9 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
     var autoWidthsFor = -1
     var fitHeights: [Int: CGFloat] = [:]
     var mergeTopLeft: [Int: MergeRange] = [:]
-    var mergeCovered = Set<Int>()
-    var mergeViews: [MergeView] = []
+    var mergeCovered = MergeIndex()
+    var visibleMerges = MergeIndex()
+    var mergeViews: [MergeView] { visibleMerges.entries }
     var activeMerges: [Int: Int] = [:]
     var viewRowOf: [Int] = []
     var lookCache: [CellLookKey: CellLook] = [:]
@@ -108,6 +109,9 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
     }
 
     var stats = SelectionStats([])
+    var statsJob: Task<Void, Never>?
+    var statsGeneration = 0
+    var statsLimited = false
 
     // MARK: Loading
 
@@ -155,7 +159,7 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
         let isODS = ext == "ods" || token == "ods"
         if !needsConversion && !isCSV && !isODS { saveBase = url }
         let (opened, version) = try await Task.detached(priority: .userInitiated) {
-            let version = SpreadsheetFileVersion(at: source)
+            let version = DocumentFileVersion(at: source)
             let wb: Workbook
             if isCSV {
                 wb = try SpreadsheetReader.readDelimited(url: source, delimiter: delimiter)
@@ -343,6 +347,7 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
     // MARK: Renderer
 
     func cleanup() {
+        cancelStatistics()
         documentRevision += 1
         workbookLoaded = false
         resetSearch()
@@ -405,6 +410,8 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
         parts.append(shownData == total ? "\(Fmt.number(total)) 行 × \(sheet.columnCount) 列" : "显示 \(Fmt.number(shownData)) / \(Fmt.number(total)) 行")
         if abs(zoom - 1) > 0.001 { parts.append("缩放 \(Int((zoom * 100).rounded()))%") }
         if hasUnsavedChanges { parts.append("● 已修改（⌘S 保存）") }
+        if statsJob != nil { parts.append("正在统计…") }
+        if statsLimited { parts.append("仅统计前 200 万格") }
         if stats.cells > 1 {
             parts.append("已选 \(Fmt.number(stats.cells)) 格")
             if stats.numeric > 0 {

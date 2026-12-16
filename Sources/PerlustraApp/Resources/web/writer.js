@@ -14,12 +14,29 @@
   const dark = () => window.matchMedia("(prefers-color-scheme: dark)").matches;
 
   let lastSent = null;
+  let pendingChange = false;
+  let revision = 0;
   function scheduleChange() {
+    if (!pendingChange) {
+      pendingChange = true;
+      post({ type: "pending", revision: ++revision });
+    }
     clearTimeout(changeTimer);
     changeTimer = setTimeout(() => {
-      const v = editor.getValue();
-      if (v !== lastSent) { lastSent = v; post({ type: "change", markdown: v }); }
+      const v = markdownValue();
+      if (pendingChange || v !== lastSent) post({ type: "change", markdown: v, revision });
+      pendingChange = false;
+      lastSent = v;
     }, 120);
+  }
+
+  function snapshot() {
+    if (!editor) throw new Error("Editor unavailable");
+    const text = markdownValue();
+    clearTimeout(changeTimer);
+    lastSent = text;
+    pendingChange = false;
+    return { text, revision };
   }
 
   function applyTheme() {
@@ -30,7 +47,7 @@
                     BASE + "/dist/css/content-theme");
     // Diagrams are drawn in the theme's colours, so a switch has to draw them again.
     vd().options.theme = d ? "dark" : "classic";
-    if (was !== vd().options.theme && area() && area().querySelector(".language-mermaid")) editor.setValue(editor.getValue(), false);
+    if (was !== vd().options.theme && area() && area().querySelector(".language-mermaid")) editor.setValue(markdownValue(), false);
   }
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
 
@@ -85,6 +102,7 @@
       link: { isOpen: false, click: (el) => post({ type: "link", href: el.getAttribute("href") || el.textContent }) },
       input: () => { scheduleChange(); refreshMarks(); },
       after: () => {
+        tableTools.reset();
         refreshMarks();
         applyTheme();
         caretToStart();
@@ -114,6 +132,39 @@
 
   const vd = () => editor && editor.vditor;
   const area = () => vd() && vd()[mode] && vd()[mode].element;
+
+  const tableTools = window.installWriterTableTools({
+    area: () => mode === "ir" ? area() : null,
+    parseMarkdown: (markdown) => vd().lute.Md2VditorIRDOM(markdown),
+    recordUndo: () => {
+      const state = vd(), history = state.undo;
+      // Vditor records the caret as a wbr. A move between cells is not an edit.
+      const previous = history[state.currentMode].lastText.replaceAll("<wbr>", "");
+      const current = history.addCaret(state, true).replaceAll("<wbr>", "");
+      if (current !== previous) history.addToUndoStack(state);
+    },
+    didEdit: () => { scheduleChange(); refreshMarks(); },
+    copyTable: (table) => copyWriterTable(table)
+  });
+
+  function markdownValue() {
+    if (!editor) return "";
+    const root = area();
+    const inCellCode = "td code, th code";
+    if (mode !== "ir" || !root ||
+        !Array.from(root.querySelectorAll(inCellCode)).some((code) => code.textContent.includes("|"))) return editor.getValue();
+    // Lute escapes pipes in regular cells but misses pipes in inline code.
+    // Protect them in a detached copy so the saved table keeps its columns on reopen.
+    let marker = "\uE000";
+    const html = root.innerHTML;
+    while (html.includes(marker)) marker += "_";
+    const copy = root.cloneNode(true);
+    for (const code of copy.querySelectorAll(inCellCode)) {
+      const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) walker.currentNode.data = walker.currentNode.data.replaceAll("|", marker);
+    }
+    return vd().lute.VditorIRDOM2Md(copy.innerHTML).replace(/\u00a0/g, " ").replaceAll(marker, "\\|");
+  }
 
   function click(name) {
     const el = vd() && vd().toolbar.elements[name];
@@ -149,11 +200,11 @@
     image: () => post({ type: "pickImage" }),
     codeBlock: () => click("code"), mathBlock: () => editor.insertValue("\n$$\n\n$$\n"),
     quote: () => click("quote"), orderedList: () => click("ordered-list"), bulletList: () => click("list"),
-    taskList: () => click("check"), table: () => click("table"), rule: () => click("line"),
+    taskList: () => click("check"), table: () => tableTools.openInsert(), rule: () => click("line"),
     indent: () => click("indent"), outdent: () => click("outdent"),
     outline: () => click("outline"), undo: () => click("undo"), redo: () => click("redo"),
     selectLine: () => selectBy("lineboundary"), selectWord: () => selectBy("word"),
-    clearFormat, moveUp: () => moveBlock(-1), moveDown: () => moveBlock(1), addTableRow
+    clearFormat, moveUp: () => moveBlock(-1), moveDown: () => moveBlock(1), addTableRow: tableTools.addRow
   };
 
   function selectBy(unit) {
@@ -194,17 +245,6 @@
     vd().undo.addToUndoStack(vd());
     scheduleChange();
     refreshMarks();
-  }
-
-  /// ⌘↩ in a table: a new row (Vditor's own key for it is ⌘=, which zooms here).
-  function addTableRow() {
-    const el = caretElement();
-    if (!el || !el.closest("td, th")) return false;
-    const e = new KeyboardEvent("keydown", { metaKey: true, key: "=", code: "Equal", bubbles: true, cancelable: true });
-    e.perlustraSynthetic = true;
-    area().dispatchEvent(e);
-    scheduleChange();
-    return true;
   }
 
   // MARK: Reading the page as it changes: focus, typewriter, outline, underlines, selection count
@@ -351,6 +391,36 @@
       if (n !== selectedChars) { selectedChars = n; post({ type: "selection", chars: n }); }
     }, 120);
   });
+
+  // WebKit normally moves the caret itself. Repair a plain click only when the
+  // previously selected range is still live, leaving drags and extended selections alone.
+  let selectionBeforeClick = null;
+  const plainPrimary = (e) => e.button === 0 && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
+  window.addEventListener("pointerdown", (e) => {
+    selectionBeforeClick = null;
+    const root = area(), selection = window.getSelection();
+    if (!plainPrimary(e) || isComposing || !inEditor(e) ||
+        !selection.rangeCount || selection.isCollapsed || !root.contains(selection.anchorNode)) return;
+    selectionBeforeClick = { root, range: selection.getRangeAt(0).cloneRange(), x: e.clientX, y: e.clientY };
+  }, true);
+  window.addEventListener("click", (e) => {
+    const before = selectionBeforeClick;
+    selectionBeforeClick = null;
+    if (!before || !plainPrimary(e) || e.detail !== 1 || area() !== before.root ||
+        !inEditor(e) || Math.hypot(e.clientX - before.x, e.clientY - before.y) > 4) return;
+    const selection = window.getSelection();
+    if (!selection.rangeCount || selection.isCollapsed || !before.root.contains(before.range.commonAncestorContainer)) return;
+    const range = selection.getRangeAt(0);
+    if (range.compareBoundaryPoints(Range.START_TO_START, before.range) ||
+        range.compareBoundaryPoints(Range.END_TO_END, before.range)) return;
+    const caret = document.caretRangeFromPoint(e.clientX, e.clientY);
+    if (caret && before.root.contains(caret.startContainer)) {
+      selection.collapse(caret.startContainer, caret.startOffset);
+    } else {
+      selection.collapseToEnd();
+    }
+  });
+
   document.addEventListener("scroll", () => { if (editor) refreshOutline(); }, true);
   document.addEventListener("keyup", (e) => {
     if (e.key.startsWith("Arrow") || e.key === "Enter" || e.key === "Backspace") centreCaret();
@@ -581,7 +651,7 @@
   function replaceAll(query, replacement) {
     const needle = new RegExp(query.replace(/[.*+?^\${}()|[\]\\]/g, "\\$&"), "gi");
     let n = 0;
-    const out = editor.getValue().split(/(\]\([^)\n]*\))/).map((part, i) =>
+    const out = markdownValue().split(/(\]\([^)\n]*\))/).map((part, i) =>
       i % 2 ? part : part.replace(needle, () => { n += 1; return replacement; })).join("");
     if (n) { editor.setValue(out, false); scheduleChange(); }
     search.ranges = matches(query);
@@ -644,10 +714,10 @@
   // Typora's shortcuts, caught before Vditor sees the keystroke. Vditor's own shortcuts that
   // clash with the app (⌘O open, ⌘J AI, ⌘L rotate…) are passed on to the app's menus.
   window.addEventListener("keydown", (e) => {
-    if (e.perlustraSynthetic || !editor) return;
+    if (e.perlustraSynthetic || !editor || !inEditor(e)) return;
     const cmd = e.metaKey, alt = e.altKey, shift = e.shiftKey, ctrl = e.ctrlKey, code = e.code;
     const isReturn = e.key === "Enter" || code === "Enter" || code === "NumpadEnter";
-    const imeKey = inEditor(e) && (isComposing || e.isComposing || e.keyCode === 229 || (isReturn && compositionEndTimer !== null));
+    const imeKey = isComposing || e.isComposing || e.keyCode === 229 || (isReturn && compositionEndTimer !== null);
     clearCompositionKey();
     if (imeKey) {
       // Vditor inserts newlines itself in code blocks and lists, so keep the IME's
@@ -659,6 +729,8 @@
       return;
     }
     const run = (name) => { e.preventDefault(); e.stopImmediatePropagation(); commands[name](); };
+    // Use the editor's history for both macOS undo and redo after structural table edits.
+    if (cmd && !alt && !ctrl && (code === "KeyZ" || e.key.toLowerCase() === "z")) return run(shift ? "redo" : "undo");
     if (cmd && !alt && !ctrl && !shift) {
       const digit = /^Digit([0-6])$/.exec(code);
       if (digit) return run(digit[1] === "0" ? "paragraph" : "h" + digit[1]);
@@ -666,7 +738,7 @@
       if (code === "KeyL") return run("selectLine");
       if (code === "KeyD") return run("selectWord");
       if (code === "Backslash") return run("clearFormat");
-      if (code === "Enter" && (addTableRow() || leaveCodeBlock())) { e.preventDefault(); e.stopImmediatePropagation(); return; }
+      if (isReturn && (tableTools.addRow() || leaveCodeBlock())) { e.preventDefault(); e.stopImmediatePropagation(); return; }
       if (code === "BracketRight") return run("indent");
       if (code === "BracketLeft") return run("outdent");
       if (code === "Slash") { e.preventDefault(); e.stopImmediatePropagation(); post({ type: "toggleSource" }); return; }
@@ -679,12 +751,24 @@
       post({ type: "toggleMode", name: code === "F8" ? "focus" : "typewriter" });
       return;
     }
-    if (code === "Tab" && !cmd && !ctrl && !alt && stepToBlank(shift)) {
+    if (cmd && shift && !alt && !ctrl && (e.key === "Backspace" || code === "Backspace") && tableTools.deleteRow()) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
     }
-    if (isReturn && !cmd && !ctrl && !alt && !shift) indentAfterEnter();
+    if (code === "Tab" && !cmd && !ctrl && !alt && (tableTools.stepCell(shift) || stepToBlank(shift))) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (isReturn && !cmd && !ctrl && !alt && !shift) {
+      if (tableTools.convertTypedHeader()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+      indentAfterEnter();
+    }
     // Typing a mark over selected text puts it around the text (Typora's auto-pairing).
     const pair = PAIRS[e.key];
     if (pair && !cmd && !ctrl && !alt && wrapsSelection()) {
@@ -709,9 +793,8 @@
   }, true);
 
   // Not every change goes through Vditor's input callback (toolbar actions, IME, cut, drops):
-  // report after any keystroke, paste, cut or drop too. Reports are debounced and skipped when
-  // the text did not change.
-  for (const type of ["keyup", "paste", "cut", "drop", "compositionend"]) {
+  // mark pending edits immediately, but avoid serializing the document on navigation keys.
+  for (const type of ["input", "cut", "drop", "compositionend"]) {
     document.addEventListener(type, () => { if (editor) scheduleChange(); }, true);
   }
 
@@ -720,6 +803,7 @@
     if (!editor) return;
     const url = (e.clipboardData && e.clipboardData.getData("text/plain") || "").trim();
     if (!/^(https?:\/\/|mailto:)\S+$/.test(url) || !wrapsSelection()) return;
+    if (/<table[\s>]/i.test(e.clipboardData.getData("text/html"))) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     wrap("[", `](${url})`);
@@ -738,11 +822,26 @@
     button.setAttribute("aria-label", "已复制");
   }, true);
 
+  const copyWriterTable = window.installMarkdownTableCopy(area, (table) => {
+    const copy = table.cloneNode(true);
+    // Converting a whole table through Markdown can split a code span containing a pipe.
+    // Export each cell's formatted contents while keeping the existing table geometry.
+    for (const row of copy.rows) {
+      for (const cell of row.cells) {
+        if (cell.childElementCount) {
+          cell.innerHTML = vd().lute.VditorIRDOM2HTML('<p data-block="0">' + cell.innerHTML + "</p>").trim();
+        }
+      }
+    }
+    return copy.outerHTML;
+  }, false);
+
   // MARK: The app's side
 
   window.perlustraWriter = {
     load(markdown, m, outline) { create(markdown, m || "ir", outline); return true; },
-    value() { return editor ? editor.getValue() : ""; },
+    value: markdownValue,
+    snapshot,
     setValue(markdown) { if (editor) { editor.setValue(markdown, false); scheduleChange(); refreshMarks(); } return true; },
     setMode(m, outline) { const v = this.value(); create(v, m, outline); return true; },
     command(name) { if (commands[name]) { commands[name](); scheduleChange(); return true; } return false; },

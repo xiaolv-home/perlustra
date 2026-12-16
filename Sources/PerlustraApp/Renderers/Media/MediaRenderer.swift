@@ -56,7 +56,7 @@ final class MediaRenderer: NSObject, Renderer, AVPictureInPictureControllerDeleg
 
     let model = PlayerModel()
     private var player: AVPlayer?
-    private let videoView = PlayerLayerView()
+    private lazy var videoView = PlayerLayerView()
     private var stage: MediaStageView?
     private var timeObserver: Any?
     private var statusObs: NSKeyValueObservation?
@@ -120,8 +120,12 @@ final class MediaRenderer: NSObject, Renderer, AVPictureInPictureControllerDeleg
             dataRate = (try? await v.load(.estimatedDataRate)) ?? 0
         }
 
-        let item = AVPlayerItem(asset: asset)
-        let p = AVPlayer(playerItem: item)
+        try Task.checkCancellation()
+        let (item, p) = await Task.detached(priority: .userInitiated) {
+            let item = AVPlayerItem(asset: asset)
+            return (item, AVPlayer(playerItem: item))
+        }.value
+        try Task.checkCancellation()
         p.preventsDisplaySleepDuringVideoPlayback = true
         player = p
         videoView.playerLayer.player = p
@@ -241,7 +245,10 @@ final class MediaRenderer: NSObject, Renderer, AVPictureInPictureControllerDeleg
             legibleOptions = group.options
             item.select(nil, in: group)
         }
-        for u in SubtitleFinder.siblings(of: asset.url) { addExternalSubtitle(u, select: false) }
+        let url = asset.url
+        let subtitles = await Task.detached { SubtitleFinder.siblings(of: url) }.value
+        guard !Task.isCancelled else { return }
+        for u in subtitles { addExternalSubtitle(u, select: false) }
         rebuildSubtitleNames()
         if !externalSubs.isEmpty { selectSubtitle(0) }
     }

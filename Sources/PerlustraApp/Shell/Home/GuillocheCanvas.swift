@@ -294,11 +294,16 @@ final class GuillocheCanvasView: MTKView {
         if !isMoving { sleep() }
     }
 
-    /// Redraws once, for changes that move nothing.
+    /// Coalesce multiple requests in one layout pass.
+    private var refreshPending = false
+
     private func refresh() {
-        guard GuillochePipeline.states != nil, frames == nil, window != nil, !isHiddenOrHasHiddenAncestor else { return }
+        guard !refreshPending, GuillochePipeline.states != nil, frames == nil, window != nil, !isHiddenOrHasHiddenAncestor else { return }
+        refreshPending = true
         DispatchQueue.main.async { [weak self] in
-            if self?.frames == nil, self?.window != nil { self?.draw() }
+            guard let self else { return }
+            self.refreshPending = false
+            if self.frames == nil, self.window != nil, !self.isHiddenOrHasHiddenAncestor { self.draw() }
         }
     }
 

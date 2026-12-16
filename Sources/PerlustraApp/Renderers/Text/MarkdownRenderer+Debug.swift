@@ -28,6 +28,7 @@ import AppKit
                 {
                     if !window.performKeyEquivalent(with: e) { window.sendEvent(e) }
                 }
+            case "paste": print("MD paste action", NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil))
             case "save": saveChanges { ok in print("MD saved", ok) }
             case "find":
                 showFind(replace: true); findBar.debugSet(find: arg, replace: "")
@@ -45,7 +46,7 @@ import AppKit
             case "appearance":
                 AppSettings.shared.appearance = AppAppearance(rawValue: arg) ?? .system
             case "js":
-                let r = try? await writer?.webView.evaluateJavaScript(arg)
+                let r = try? await activeWebView?.evaluateJavaScript(arg)
                 print("MD js → \(String(describing: r).prefix(600))")
             default: print("MD unknown verb", verb)
             }

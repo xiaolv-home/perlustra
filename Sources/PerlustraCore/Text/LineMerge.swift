@@ -20,7 +20,7 @@ public enum LineMerge {
             let oEnd = j < b.count ? toOriginal[j]! : o.count
             let eEnd = j < b.count ? toEdited[j]! : e.count
             // The stretch before it: the user's version if they changed it, else the file's own.
-            if Array(e[ei..<eEnd]) == Array(b[i..<j]) { out += o[oi..<oEnd] } else { out += e[ei..<eEnd] }
+            if e[ei..<eEnd].elementsEqual(b[i..<j]) { out += o[oi..<oEnd] } else { out += e[ei..<eEnd] }
             guard j < b.count else { break }
             out.append(o[oEnd])
             i = j + 1

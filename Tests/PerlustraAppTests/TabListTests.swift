@@ -14,6 +14,25 @@ struct TabListTests {
         return (tabs, docs)
     }
 
+    @Test("大量标签仅挂载可见范围及两侧邻居，当前标签始终可达")
+    func crowdedWindow() {
+        let (tabs, docs) = list(120, width: 580)
+        for doc in docs {
+            tabs.select(doc)
+            let range = tabs.displayedIndices(offset: tabs.scrollOffset)
+            #expect(range.count <= 11)
+            #expect(tabs.docs[range].contains { $0 === doc })
+        }
+    }
+
+    @Test("缩放只调整界面标签，屏幕尺寸不可用时使用原字号")
+    func chromeMetrics() {
+        let size = CGSize(width: 2560, height: 1440)
+        #expect(ChromeMetrics.labelScale(points: size, millimetres: .zero) == 1)
+        let large = ChromeMetrics.labelScale(points: size, millimetres: CGSize(width: 550, height: 310))
+        #expect(large > 1 && large <= 1.16)
+    }
+
     @Test("拖过半个标签才交换位置")
     func tradesPastHalfway() {
         let (tabs, d) = list(3)

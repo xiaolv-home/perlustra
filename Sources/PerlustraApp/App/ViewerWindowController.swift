@@ -45,6 +45,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
     let browser = FolderBrowser()
     private var stages: [ObjectIdentifier: StageViewController] = [:]
     private let stageHost = NSViewController()
+    private weak var displayedStage: NSView?
     private let split = NSSplitViewController()
     private var sidebarItem: NSSplitViewItem!
     private weak var tabStripContainer: TabStripContainer?
@@ -75,6 +76,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
         let first = ViewerModel()
         tabs = TabList(first: first)
         super.init(window: window)
+        tabs.updateScreen(window.screen)
         stageHost.view = NSView()
         ai.workspace = self
         adopt(first)
@@ -150,7 +152,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
         stageHost.addChild(s)
     }
 
-    /// Puts a document's content in the window; the others stay alive (state kept) but detached.
+    /// Switch only the two affected views, keeping other tabs at their last layout.
     private func show(_ m: ViewerModel) {
         guard let s = stages[ObjectIdentifier(m)] else { return }
         // Every open document stays in the window and only its visibility changes: taking a view
@@ -160,11 +162,16 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
         if s.view.superview !== stageHost.view { stageHost.view.addSubview(s.view) }
         if s.view.frame != stageHost.view.bounds { s.view.frame = stageHost.view.bounds }
         s.view.autoresizingMask = [.width, .height]
-        for v in stageHost.view.subviews where v !== s.view {
-            v.autoresizingMask = []
-            v.isHidden = true
+        if displayedStage !== s.view {
+            displayedStage?.autoresizingMask = []
+            displayedStage?.isHidden = true
+            // Pin a hidden stage to its current appearance. Otherwise a theme switch
+            // invalidates every offscreen grid, WebKit page and hosting view at once.
+            if let old = displayedStage { old.appearance = old.effectiveAppearance }
+            s.view.appearance = nil
+            s.view.isHidden = false
+            displayedStage = s.view
         }
-        s.view.isHidden = false
         tabs.select(m)
         window?.title = m.file?.name ?? "Perlustra"
         window?.representedURL = m.file?.url
@@ -202,6 +209,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     private func finishClosing(_ m: ViewerModel) {
+        guard tabs.docs.contains(where: { $0 === m }) else { return }
         if tabs.docs.count == 1 {
             // The last tab: back to the home page rather than an empty window.
             m.close()
@@ -211,7 +219,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
         }
         // The tab goes first and the clearing up (web views, players) once it has gone, so closing
         // never waits for it. Sound stops right away.
-        let next = tabs.neighbour(of: m)
+        let next = m === model ? tabs.neighbour(of: m) : nil
         let stage = stages.removeValue(forKey: ObjectIdentifier(m))
         m.renderer?.willBeReplaced()
         tabs.remove(m)
@@ -275,6 +283,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
         onClose?(self)
     }
 
+    func windowDidChangeScreen(_ notification: Notification) {
+        tabs.updateScreen(window?.screen)
+        updateStripWidth()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        tabs.updateScreen(window?.screen)
+    }
+
     func windowDidResize(_ notification: Notification) { updateStripWidth() }
 
     func updateStripWidth() { updateStripWidth(sidebarCollapsed: sidebarItem?.isCollapsed ?? true) }
@@ -286,7 +303,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
         // What the toolbar needs besides the tabs: the buttons on the right, and with the sidebar
         // closed also the window controls and the sidebar button on the left.
         let width = max(200, w.frame.width - sidebar - (sidebarCollapsed ? 470 : 350))
-        tabs.availableWidth = width
+        if tabs.availableWidth != width { tabs.availableWidth = width }
         tabStripContainer?.setWidth(width)
     }
 

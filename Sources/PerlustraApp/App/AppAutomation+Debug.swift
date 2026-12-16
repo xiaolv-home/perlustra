@@ -213,7 +213,9 @@ import PerlustraCore
                 case let c where c.hasPrefix("aikey:"):
                     // aikey:provider|value — stores a key the way 设置 does (scratch folder when scripted).
                     let p = c.dropFirst("aikey:".count).split(separator: "|", maxSplits: 1).map(String.init)
-                    if p.count == 2 { AIConfig.shared.setAPIKey(p[1], for: CloudProvider.find(p[0])) }
+                    if p.count == 2 {
+                        do { try AIConfig.shared.setAPIKey(p[1], for: CloudProvider.find(p[0])) } catch { print("KEY save failed") }
+                    }
                     print("KEY \(p.first ?? "") = \(AIConfig.shared.apiKey(CloudProvider.find(p.first ?? "")) == nil ? "none" : "set")")
                 case "aihistory":
                     for (i, h) in AIConversations.shared.list.enumerated() { print("HISTORY \(i) \(h.title) | \(h.file ?? "-") | \(h.preview.prefix(40))") }
@@ -387,15 +389,21 @@ import PerlustraCore
             let files = ViewerModel.listSiblings(in: dir, showHidden: false)
             print("stress: \(files.count) files × \(rounds) rounds")
             var baseline: Double = 0
+            // Heap caches can outlive a closed document. Report actual surviving renderers
+            // separately, without keeping them alive through the diagnostic itself.
+            let observed = NSHashTable<AnyObject>.weakObjects()
             for r in 1...max(1, rounds) {
                 for u in files {
                     _ = await load(u, wc, timeout: 15)
+                    if let renderer = wc.model.renderer { observed.add(renderer) }
                     await sleep(0.25)
                 }
                 wc.model.close()
                 await sleep(1.0)
                 let mb = Self.footprintMB()
                 if r == 1 { baseline = mb }
+                let retained = observed.allObjects.map { String(describing: type(of: $0)) }.sorted()
+                print("renderers after close", retained.count, retained.joined(separator: ", "))
                 print(String(format: "round %d: footprint %.1f MB (Δ vs round 1: %+.1f MB)", r, mb, mb - baseline))
                 fflush(stdout)
             }

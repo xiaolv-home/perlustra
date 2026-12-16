@@ -19,7 +19,7 @@ protocol SidebarHost: AnyObject {
 /// It follows the open file, but you can walk up and into other folders without opening anything.
 @MainActor
 final class FolderBrowser: ObservableObject {
-    struct Item: Identifiable, Hashable {
+    struct Item: Identifiable, Hashable, Sendable {
         let url: URL
         let isFolder: Bool
         var id: URL { url }
@@ -28,6 +28,16 @@ final class FolderBrowser: ObservableObject {
 
     @Published private(set) var dir: URL?
     @Published private(set) var items: [Item] = []
+    private struct Listing: Sendable {
+        let items: [Item]
+        let files: [URL]
+        let writable: Bool
+    }
+
+    private var listing: Task<Listing, Never>?
+    private var listingIncludesHidden = false
+    private var revision = 0
+    private var watchRevision = 0
     private static let lastDirKey = "lastBrowseDir"
 
     init() {
@@ -55,17 +65,31 @@ final class FolderBrowser: ObservableObject {
         guard let d = dir else { return }
         watch(d)
         let showHidden = AppSettings.shared.showHiddenSiblings
-        // Listed off the main thread: macOS can hold a listing of 文稿 / 桌面 / 下载 until you
-        // answer its permission prompt, and the window must not freeze meanwhile. The old list
-        // stays until the new one is ready, so there is no blank moment.
-        Task { [weak self] in
-            let (list, writable) = await Task.detached(priority: .userInitiated) {
-                (Self.list(d, showHidden: showHidden), FileManager.default.isWritableFile(atPath: d.path))
-            }.value
-            guard let self, self.dir == d else { return }
-            self.items = list
-            self.canCreateFiles = writable
+        // Keep one immutable listing for the sidebar and all tabs opened in this folder.
+        // Older reloads may finish last, e.g. on network volumes.
+        listing?.cancel()
+        revision &+= 1
+        let current = revision
+        let job = Task.detached(priority: .userInitiated) {
+            let items = Self.list(d, showHidden: showHidden)
+            let files = items.lazy.filter { !$0.isFolder }.map(\.url)
+            return Listing(items: items, files: Array(files), writable: FileManager.default.isWritableFile(atPath: d.path))
         }
+        listing = job
+        listingIncludesHidden = showHidden
+        Task { [weak self] in
+            let result = await job.value
+            guard let self, self.revision == current else { return }
+            self.items = result.items
+            self.canCreateFiles = result.writable
+        }
+    }
+
+    func files(in folder: URL, showHidden: Bool) async -> [URL]? {
+        guard folder.standardizedFileURL == dir, showHidden == listingIncludesHidden, let listing else { return nil }
+        let current = revision
+        let result = await listing.value
+        return revision == current ? result.files : nil
     }
 
     // MARK: Keeping up with the disk
@@ -74,19 +98,21 @@ final class FolderBrowser: ObservableObject {
     private var watched: URL?
     private var pendingReload: DispatchWorkItem?
 
-    deinit { watcher?.cancel() }
+    deinit { watcher?.cancel(); listing?.cancel(); pendingReload?.cancel() }
 
     /// Files added, removed or renamed in this folder, by anything, show up by themselves. Opened
     /// off the main thread for the same reason the listing is.
     private func watch(_ d: URL) {
         guard watched != d else { return }
         watched = d
+        watchRevision &+= 1
+        let current = watchRevision
         watcher?.cancel()
         watcher = nil
         Task { [weak self] in
             let descriptor = await Task.detached(priority: .utility) { open(d.path, O_EVTONLY) }.value
             guard descriptor >= 0 else { return }
-            guard let self, self.watched == d else {
+            guard let self, self.watchRevision == current else {
                 close(descriptor)
                 return
             }
@@ -185,9 +211,13 @@ final class FolderBrowser: ObservableObject {
                 at: dir, includingPropertiesForKeys: keys,
                 options: showHidden ? [] : [.skipsHiddenFiles])
         else { return [] }
-        let items = urls.map { u -> Item in
-            let rv = try? u.resourceValues(forKeys: Set(keys))
-            return Item(url: u.standardizedFileURL, isFolder: rv?.isDirectory == true && rv?.isPackage != true)
+        var items: [Item] = []
+        items.reserveCapacity(urls.count)
+        let metadata = Set(keys)
+        for u in urls {
+            if Task.isCancelled { return [] }
+            let rv = try? u.resourceValues(forKeys: metadata)
+            items.append(Item(url: u.standardizedFileURL, isFolder: rv?.isDirectory == true && rv?.isPackage != true))
         }
         return items.sorted { a, b in
             if a.isFolder != b.isFolder { return a.isFolder }

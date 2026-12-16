@@ -85,7 +85,7 @@ class WebDocumentRenderer: NSObject, ObservableObject {
         if editableSource {
             c.makeEditable(language: sourceLanguage)
             c.onEdit = { [weak self] text in
-                guard let self else { return }
+                guard let self, self.mode == self.sourceMode, self.sourceIsFilled else { return }
                 self.sourceText = text
                 self.sourceDidChange(text)
             }
@@ -132,7 +132,7 @@ class WebDocumentRenderer: NSObject, ObservableObject {
         }
         if !findBar.isHidden && findDriver == nil && findBar.showsReplace { showFind() }
         let first: NSView? = mode == sourceMode ? code?.textView : mode == 0 ? web : panes[mode]
-        container.window?.makeFirstResponder(first)
+        if !container.isHiddenOrHasHiddenAncestor { container.window?.makeFirstResponder(first) }
         host?.rendererDidUpdate()
     }
 

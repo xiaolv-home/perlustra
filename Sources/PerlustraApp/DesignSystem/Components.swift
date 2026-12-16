@@ -100,10 +100,10 @@ struct LensButton: View {
             Image(systemName: symbol)
                 .font(.system(size: 12.5, weight: .medium))
                 .frame(width: 28, height: 24)
-                .foregroundStyle(active ? Theme.ember : (hover ? Color.primary : Color.primary.opacity(0.72)))
+                .foregroundStyle(active ? Theme.selectedInk : (hover ? Color.primary : Theme.secondaryInk))
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(active ? Theme.emberSoft : (hover ? Color.primary.opacity(0.08) : .clear))
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(active ? Theme.emberSoft : (hover ? Theme.hoverFill : .clear))
                 )
                 .contentShape(Rectangle())
         }
@@ -124,14 +124,14 @@ struct LensSegment: View {
         HStack(spacing: 2) {
             ForEach(options.indices, id: \.self) { i in
                 Button {
-                    selection = i
+                    if selection != i { selection = i }
                 } label: {
                     Text(options[i])
                         .font(.system(size: 11, weight: selection == i ? .semibold : .regular))
                         .padding(.horizontal, 9).frame(height: 22)
-                        .foregroundStyle(selection == i ? Theme.ember : Color.primary.opacity(0.7))
+                        .foregroundStyle(selection == i ? Theme.selectedInk : Theme.secondaryInk)
                         .background(
-                            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
                                 .fill(selection == i ? Theme.emberSoft : .clear)
                         )
                         .contentShape(Rectangle())
@@ -139,7 +139,7 @@ struct LensSegment: View {
             }
         }
         .padding(2)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.primary.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.045)))
     }
 }
 

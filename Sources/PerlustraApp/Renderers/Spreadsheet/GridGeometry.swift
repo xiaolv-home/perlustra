@@ -2,7 +2,7 @@ import AppKit
 import PerlustraCore
 
 /// A rectangle of cells in *view* coordinates: rows index the visible-row list, columns are sheet columns.
-struct GridRect: Equatable {
+struct GridRect: Equatable, Sendable {
     enum Kind { case cells, rows, columns }
 
     var r0: Int, r1: Int, c0: Int, c1: Int

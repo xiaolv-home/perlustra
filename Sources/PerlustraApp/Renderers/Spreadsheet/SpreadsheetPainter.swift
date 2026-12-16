@@ -219,7 +219,7 @@ extension SpreadsheetRenderer {
         for (r, c) in erase { c.setFill(); r.fill() }
 
         // 3. Merged areas: one fill, one text.
-        for mv in mergeViews where mv.vr1 >= rows.lowerBound && mv.vr0 < rows.upperBound {
+        for mv in visibleMerges.candidates(rows) where mv.vr1 >= rows.lowerBound && mv.vr0 < rows.upperBound {
             guard let rect = mergeRect(mv), rect.intersects(dirty) else { continue }
             let sr = mv.m.r0, c = mv.m.c0
             let value = s.cell(sr, c)
@@ -280,12 +280,14 @@ extension SpreadsheetRenderer {
                 Theme.emberNS.withAlphaComponent(0.11).setFill()
                 rr.fill(using: .sourceOver)
             }
-            Theme.emberNS.withAlphaComponent(0.85).setStroke()
+            Theme.emberNS.withAlphaComponent(0.95).setStroke()
             let p = NSBezierPath(rect: rr.insetBy(dx: 0.5, dy: 0.5))
             p.lineWidth = 1
             p.stroke()
         }
-        if active.row < visible.count, let a = activeOutline(at: active, kind: rects.last?.kind), a.intersects(dirty.insetBy(dx: -2, dy: -2)) {
+        if rects.count == 1, rects.first?.cellCount == 1, active.row < visible.count, let a = activeOutline(at: active, kind: rects.last?.kind),
+            a.intersects(dirty.insetBy(dx: -2, dy: -2))
+        {
             Theme.emberNS.setStroke()
             let p = NSBezierPath(rect: a.insetBy(dx: 1, dy: 1))
             p.lineWidth = 2

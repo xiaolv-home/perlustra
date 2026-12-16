@@ -78,6 +78,8 @@ final class CodeView: NSView {
     let scrollView = NSScrollView()
     let textView: NSTextView
     private var ruler: LineNumberRuler!
+    private var indexTask: Task<Void, Never>?
+    private var textGeneration = 0
     private var highlightTask: Task<Void, Never>?
     private(set) var lineCount = 0
     private(set) var highlighted = false
@@ -171,31 +173,29 @@ final class CodeView: NSView {
 
     /// Replaces the content. Line indexing and highlighting run off the main thread.
     func setText(_ text: String, language: String?, highlight: Bool) async {
+        indexTask?.cancel()
+        textGeneration &+= 1
+        let generation = textGeneration
+        editTimer?.invalidate()
         highlightTask?.cancel()
         highlighted = false
         let attrs = textView.typingAttributes
         let ns = text as NSString
-        let starts = await Task.detached(priority: .userInitiated) { CodeView.lineStarts(ns) }.value
-        await MainActor.run { [weak self] in
-            guard let self else { return }
-            self.lineCount = starts.count
-            let storage = NSTextStorage(string: text, attributes: attrs)
-            self.textView.layoutManager?.replaceTextStorage(storage)
-            self.ruler.lineStarts = starts
-            self.textView.scrollToBeginningOfDocument(nil)
-            self.textView.setSelectedRange(NSRange(location: 0, length: 0))
+        let indexing = Task.detached(priority: .userInitiated) { CodeView.lineStarts(ns) }
+        let starts = await withTaskCancellationHandler {
+            await indexing.value
+        } onCancel: {
+            indexing.cancel()
         }
-
+        guard !Task.isCancelled, generation == textGeneration else { return }
+        lineCount = starts.count
+        let storage = NSTextStorage(string: text, attributes: attrs)
+        textView.layoutManager?.replaceTextStorage(storage)
+        ruler.lineStarts = starts
+        textView.scrollToBeginningOfDocument(nil)
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
         guard highlight, let lang = language, let hl = SyntaxHighlighter.forLanguage(lang) else { return }
-        highlightTask = Task { [weak self] in
-            let tokens = await Task.detached(priority: .utility) { () -> [Token] in
-                hl.tokens(in: text, isCancelled: { Task.isCancelled })
-            }.value
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                self?.applyHighlight(tokens, resetBaseFont: false)
-            }
-        }
+        scheduleHighlight(text, highlighter: hl, resetFont: false)
     }
 
     nonisolated static func lineStarts(_ ns: NSString) -> [Int] {
@@ -206,6 +206,7 @@ final class CodeView: NSView {
         var buf = [unichar](repeating: 0, count: chunk)
         var pos = 0
         while pos < len {
+            if Task.isCancelled { return [] }
             let n = min(chunk, len - pos)
             ns.getCharacters(&buf, range: NSRange(location: pos, length: n))
             for i in 0..<n where buf[i] == 10 { starts.append(pos + i + 1) }
@@ -215,6 +216,8 @@ final class CodeView: NSView {
     }
 
     func cancel() {
+        indexTask?.cancel()
+        textGeneration &+= 1
         highlightTask?.cancel()
         editTimer?.invalidate()
     }
@@ -237,9 +240,29 @@ final class CodeView: NSView {
 
     /// Re-highlights and re-numbers shortly after typing pauses (typing itself stays light).
     fileprivate func textEdited() {
+        indexTask?.cancel()
+        textGeneration &+= 1
+        highlightTask?.cancel()
         let text = textView.string
-        ruler.lineStarts = CodeView.lineStarts(text as NSString)
-        lineCount = ruler.lineStarts.count
+        if text.utf8.count < 128 * 1024 {
+            ruler.lineStarts = CodeView.lineStarts(text as NSString)
+            lineCount = ruler.lineStarts.count
+        } else {
+            let generation = textGeneration
+            indexTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 65_000_000)
+                guard !Task.isCancelled else { return }
+                let worker = Task.detached { CodeView.lineStarts(text as NSString) }
+                let offsets = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard let self, !Task.isCancelled, generation == self.textGeneration else { return }
+                self.ruler.lineStarts = offsets
+                self.lineCount = offsets.count
+            }
+        }
         editTimer?.invalidate()
         editTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -255,16 +278,24 @@ final class CodeView: NSView {
         guard let lang = editLanguage, let hl = SyntaxHighlighter.forLanguage(lang),
             text.utf8.count <= AppSettings.shared.highlightLimitBytes
         else { return }
+        scheduleHighlight(text, highlighter: hl, resetFont: true)
+    }
+
+    private func scheduleHighlight(_ text: String, highlighter: SyntaxHighlighter, resetFont: Bool) {
         highlightTask?.cancel()
+        let generation = textGeneration
         highlightTask = Task { [weak self] in
-            let tokens = await Task.detached(priority: .utility) { () -> [Token] in
-                hl.tokens(in: text, isCancelled: { Task.isCancelled })
-            }.value
             guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, self.textView.string == text else { return }
-                self.applyHighlight(tokens, resetBaseFont: true)
+            let worker = Task.detached(priority: .utility) {
+                highlighter.tokens(in: text, isCancelled: { Task.isCancelled })
             }
+            let tokens = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard let self, !Task.isCancelled, generation == self.textGeneration else { return }
+            self.applyHighlight(tokens, resetBaseFont: resetFont)
         }
     }
 

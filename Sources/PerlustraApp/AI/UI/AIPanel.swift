@@ -28,6 +28,7 @@ struct AIPanel: View {
         .background(Color(nsColor: Theme.surface))
         .onAppear { models.refresh() }
         .onChange(of: config.mode) { _, _ in models.refresh() }
+        .onChange(of: config.cloudBaseURLs) { _, _ in models.resetCloudList() }
     }
 
     // MARK: Header
@@ -354,29 +355,49 @@ final class AIModelList: ObservableObject {
     @Published var loading = false
     @Published var error: String?
 
+    func resetCloudList() {
+        guard AIConfig.shared.mode == .cloud else { return }
+        refreshTask?.cancel()
+        loading = false
+        models = []
+        error = nil
+    }
+
+    private var refreshTask: Task<Void, Never>?
     func refresh() {
+        refreshTask?.cancel()
         let config = AIConfig.shared
         loading = true
         error = nil
-        Task {
-            defer { loading = false }
+        refreshTask = Task {
+            guard !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { loading = false } }
             switch config.mode {
             case .local:
-                if let found = await config.detectLocal() {
+                let base = config.localBaseURL
+                let found = await config.detectLocal(allowFallback: config.localModel.isEmpty)
+                guard !Task.isCancelled, config.mode == .local, config.localBaseURL == base else { return }
+                if let found {
                     if config.localBaseURL != found.base { config.localBaseURL = found.base }
                     models = found.models
-                    if !found.models.contains(config.localModel) { config.localModel = Self.preferred(found.models) }
+                    if config.localModel.isEmpty { config.localModel = Self.preferred(found.models) }
                 } else {
                     models = []
                     error = "没找到本地模型：请打开 LM Studio 或 Ollama"
                 }
             case .cloud:
                 let p = config.provider
-                guard let key = config.apiKey(p), let u = URL(string: config.cloudBaseURL(p)), u.host != nil else { models = []; return }
+                guard let endpoint = try? config.cloudEndpoint(p, requireModel: false) else { models = []; return }
                 do {
-                    let list = try await AIClients.listModels(AIEndpoint(proto: p.proto, baseURL: u, model: config.cloudModel(p), apiKey: key))
+                    let list = try await AIClients.listModels(endpoint)
+                    guard !Task.isCancelled, config.mode == .cloud, config.provider == p, (try? config.cloudEndpoint(p, requireModel: false)) == endpoint else {
+                        return
+                    }
                     models = list.sorted()
                 } catch {
+                    guard !Task.isCancelled, config.mode == .cloud, config.provider == p, (try? config.cloudEndpoint(p, requireModel: false)) == endpoint else {
+                        return
+                    }
                     models = []
                     self.error = (error as? AIError)?.message ?? error.localizedDescription
                 }

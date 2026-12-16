@@ -1,0 +1,18 @@
+.perlustra-copy-table {
+  position: fixed;
+  z-index: 6;
+  transform: translateX(-100%);
+  font: 600 12px/1.25 -apple-system, "PingFang SC", sans-serif;
+  white-space: nowrap;
+  color: var(--ink, CanvasText);
+  background: var(--raised, var(--paper, Canvas));
+  border: 1px solid var(--rule, GrayText);
+  border-radius: 5px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.perlustra-copy-table:hover,
+.perlustra-copy-table:focus-visible {
+  color: var(--ember, LinkText);
+}

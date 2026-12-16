@@ -190,3 +190,47 @@ html, body { margin: 0; height: 100%; background: var(--paper); }
   .vditor-reset table tr, .vditor-reset table th, .vditor-reset table td { border-color: rgba(255, 255, 255, .2) !important; }
   .vditor-reset table tbody tr:nth-child(even) { background: rgba(255, 255, 255, .03) !important; }
 }
+
+/* Contextual controls are positioned outside the editable document. */
+.writer-table-tools, #writer-table-actions {
+  position: fixed; z-index: 30;
+  padding: 3px; border: 1px solid var(--rule); border-radius: 6px;
+  background: var(--raised); color: var(--ink); font: 13px var(--sans);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .18);
+}
+.writer-table-tools { display: flex; gap: 2px; }
+.writer-table-tools[hidden], #writer-table-actions[hidden] { display: none; }
+.writer-table-tools button, #writer-table-actions button, #writer-table-dialog button {
+  color: var(--ink); background: transparent; border: 1px solid transparent; border-radius: 4px;
+  padding: 3px 6px; font: inherit; cursor: pointer;
+}
+.writer-table-tools button:hover, #writer-table-actions button:hover, #writer-table-dialog button:hover,
+.writer-table-tools [aria-pressed="true"] { background: var(--tint); color: var(--link); }
+.writer-table-tools button:focus-visible, #writer-table-actions button:focus-visible, #writer-table-dialog :focus-visible {
+  outline: 2px solid var(--link); outline-offset: -1px;
+}
+#writer-table-actions { min-width: 145px; max-height: calc(100vh - 8px); overflow-y: auto; }
+#writer-table-actions button { display: block; width: 100%; text-align: left; padding: 5px 8px; }
+#writer-table-actions hr { margin: 3px 0; border: 0; border-top: 1px solid var(--rule); }
+#writer-table-dialog {
+  box-sizing: border-box; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px);
+  padding: 14px; background: var(--raised); color: var(--ink); border: 1px solid var(--rule);
+  border-radius: 8px; font: 13px var(--sans);
+}
+#writer-table-dialog::backdrop { background: rgba(0, 0, 0, .25); }
+#writer-table-dialog h2 { font: 600 14px var(--sans); margin: 0 0 10px; }
+.writer-table-grid { display: grid; grid-template-columns: repeat(6, 22px); gap: 3px; margin-bottom: 10px; }
+#writer-table-dialog .writer-table-grid button {
+  width: 22px; height: 16px; padding: 0; border: 1px solid var(--rule); border-radius: 2px;
+}
+#writer-table-dialog .writer-table-grid .selected { border-color: var(--link); background: var(--tint); }
+.writer-table-dimensions { display: flex; gap: 8px; }
+.writer-table-dimensions label { display: grid; gap: 4px; }
+.writer-table-dimensions input {
+  box-sizing: border-box; width: 102px; padding: 4px; font: inherit;
+  background: var(--paper); color: var(--ink); border: 1px solid var(--rule); border-radius: 4px;
+}
+.writer-table-confirm { display: flex; justify-content: flex-end; gap: 6px; margin-top: 10px; }
+#writer-table-dialog .writer-table-confirm button { border-color: var(--rule); }
+#writer-table-dialog button[type="submit"] { color: var(--link); }
+#writer-table-shrink { margin: 8px 0 0; color: var(--ink-2); }

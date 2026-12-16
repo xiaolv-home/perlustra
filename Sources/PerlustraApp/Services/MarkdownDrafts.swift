@@ -1,3 +1,4 @@
+import PerlustraCore
 import Foundation
 
 /// New Markdown documents start as drafts in ~/Library/Application Support/Perlustra/Drafts: they
@@ -19,21 +20,27 @@ enum MarkdownDrafts {
 
     /// A new draft: empty and called 未命名 N.md, or holding a template's text under its name.
     static func create(named name: String = "未命名", content: String = "") throws -> URL {
+        try create(in: root, named: name, content: content)
+    }
+
+    static func create(in root: URL, named name: String, content: String) throws -> URL {
         let fm = FileManager.default
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        // Empty drafts left behind (the app quit unexpectedly) are not worth keeping.
-        for f in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        where f.pathExtension == "md" && ((try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 1) == 0 {
-            try? fm.removeItem(at: f)
-        }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // An empty draft can still be open in another tab. Only its owning tab may discard it.
+        let stem = name.components(separatedBy: CharacterSet(charactersIn: "/:\\")).joined()
+        guard !stem.isEmpty, stem != ".", stem != ".." else { throw SaveError("草稿名称无效") }
+        let bytes = Data(content.utf8)
         var n = 1
-        var url = root.appendingPathComponent("\(name).md")
-        while fm.fileExists(atPath: url.path) {
-            n += 1
-            url = root.appendingPathComponent("\(name) \(n).md")
+        while true {
+            let filename = n == 1 ? "\(stem).md" : "\(stem) \(n).md"
+            let url = root.appendingPathComponent(filename)
+            do {
+                try bytes.write(to: url, options: .withoutOverwriting)
+                return url
+            } catch CocoaError.fileWriteFileExists {
+                n += 1
+            }
         }
-        try Data(content.utf8).write(to: url)
-        return url
     }
 
     static func discard(_ url: URL) {
@@ -43,24 +50,9 @@ enum MarkdownDrafts {
 
     /// A file name from the document: its first heading or first line.
     static func suggestedName(for text: String) -> String {
-        let first = text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
+        let first = text.split(separator: "\n").lazy.map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
         var name = first.drop { $0 == "#" }.trimmingCharacters(in: .whitespaces)
         name = name.components(separatedBy: CharacterSet(charactersIn: "/:\\\\*?\"<>|")).joined()
         return name.isEmpty ? "未命名" : String(name.prefix(40))
-    }
-
-    /// Copies the pictures the text links under assets/ from a draft's folder to the new one.
-    static func moveAssets(of text: String, from: URL, to: URL) {
-        let fm = FileManager.default
-        guard let re = try? NSRegularExpression(pattern: #"\((assets/[^)\s]+)\)"#) else { return }
-        let paths = re.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
-            Range($0.range(at: 1), in: text).map { String(text[$0]).removingPercentEncoding ?? String(text[$0]) }
-        }
-        for p in Set(paths) {
-            let src = from.appendingPathComponent(p), dst = to.appendingPathComponent(p)
-            guard fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) else { continue }
-            try? fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? fm.copyItem(at: src, to: dst)
-        }
     }
 }

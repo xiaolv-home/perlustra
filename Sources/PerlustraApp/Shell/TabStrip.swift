@@ -2,6 +2,14 @@ import SwiftUI
 import AppKit
 import PerlustraCore
 
+/// Only file identity and unsaved state invalidate a tab or the folder list.
+/// Selection statistics, media times and load progress belong to the document stage.
+@MainActor
+final class TabSummary: ObservableObject {
+    @Published var file: FileContext?
+    @Published var dirty = false
+}
+
 /// The documents open in one window, and which one is showing.
 @MainActor
 final class TabList: ObservableObject {
@@ -11,7 +19,16 @@ final class TabList: ObservableObject {
     @Published var availableWidth: CGFloat = 600
 
     /// Every change to the row of tabs moves the same way.
-    static let motion = Animation.snappy(duration: 0.22)
+    static var motion: Animation? {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeOut(duration: 0.14)
+    }
+
+    @Published private(set) var labelScale: CGFloat = 1
+
+    func updateScreen(_ screen: NSScreen?) {
+        let next = ChromeMetrics.labelScale(for: screen)
+        if next != labelScale { labelScale = next }
+    }
 
     init(first: ViewerModel) {
         docs = [first]
@@ -50,7 +67,7 @@ final class TabList: ObservableObject {
         return x
     }
 
-    func select(_ m: ViewerModel) { current = m }
+    func select(_ m: ViewerModel) { if current !== m { current = m } }
 
     /// The tab to show after `m` closes: the one to its right, else to its left.
     func neighbour(of m: ViewerModel) -> ViewerModel? {
@@ -75,6 +92,14 @@ final class TabList: ObservableObject {
         let centre = CGFloat(i) * (chipWidth + Self.gap) + chipWidth / 2
         return min(max(0, centre - visibleWidth / 2), contentWidth - visibleWidth)
     }
+    /// Keep one neighbour mounted at each edge while sliding the strip.
+    func displayedIndices(offset: CGFloat) -> Range<Int> {
+        let step = chipWidth + Self.gap
+        let first = max(0, Int(offset / step) - 1)
+        let end = min(docs.count, Int(ceil((offset + visibleWidth) / step)) + 1)
+        return min(first, end)..<end
+    }
+
     /// Right of this the strip is empty, and the window can be dragged by it.
     var usedWidth: CGFloat { visibleWidth + Self.gap + Self.plusWidth }
 }
@@ -142,21 +167,32 @@ struct TabStrip: View {
     var body: some View {
         let chip = tabs.chipWidth
         let step = chip + TabList.gap
+        let offset = tabs.scrollOffset
+        let indices = tabs.displayedIndices(offset: offset)
+        var chips = indices.map { (index: $0, doc: tabs.docs[$0]) }
+        if let dragged, let i = tabs.docs.firstIndex(where: { $0 === dragged }), !indices.contains(i) {
+            chips.append((index: i, doc: dragged))
+        }
+        return strip(chips, width: chip, step: step, offset: offset)
+    }
+
+    private func strip(_ chips: [(index: Int, doc: ViewerModel)], width chip: CGFloat, step: CGFloat, offset: CGFloat) -> some View {
         HStack(spacing: TabList.gap) {
             ZStack(alignment: .leading) {
-                ForEach(Array(tabs.docs.enumerated()), id: \.element.id) { index, doc in
+                ForEach(chips, id: \.doc.id) { index, doc in
                     let isDragged = dragged === doc
-                    TabChip(model: doc, active: doc === tabs.current, width: chip, onSelect: { select(doc) }, onClose: { close(doc) })
-                        .offset(x: CGFloat(index) * step + (isDragged ? dragX : 0))
-                        .zIndex(isDragged ? 1 : 0)
-                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .leading)))
-                        .transaction { if isDragged { $0.animation = nil } }
-                        .gesture(reorder(doc))
+                    TabChip(
+                        model: doc.tab, scale: tabs.labelScale, active: doc === tabs.current, width: chip, onSelect: { select(doc) }, onClose: { close(doc) }
+                    )
+                    .offset(x: CGFloat(index) * step + (isDragged ? dragX : 0))
+                    .zIndex(isDragged ? 1 : 0)
+                    .transition(.identity)
+                    .transaction { if isDragged { $0.animation = nil } }
+                    .gesture(reorder(doc))
                 }
             }
             .frame(width: tabs.contentWidth, height: 26, alignment: .leading)
-            .offset(x: -tabs.scrollOffset)
-            .animation(TabList.motion, value: tabs.scrollOffset)
+            .offset(x: -offset)
             .frame(width: tabs.visibleWidth, height: 30, alignment: .leading)
             .clipped()
             Button(action: newTab) {
@@ -192,15 +228,14 @@ struct TabStrip: View {
 }
 
 private struct TabChip: View {
-    @ObservedObject var model: ViewerModel
+    @ObservedObject var model: TabSummary
+    let scale: CGFloat
     let active: Bool
     let width: CGFloat
     let onSelect: () -> Void
     let onClose: () -> Void
     @State private var hover = false
     @State private var hoverClose = false
-
-    private var dirty: Bool { model.renderer?.hasUnsavedChanges == true }
 
     var body: some View {
         HStack(spacing: 6) {
@@ -213,8 +248,8 @@ private struct TabChip: View {
             }
             Spacer(minLength: 0)
             ZStack {
-                if dirty && !hover {
-                    Circle().fill(Color.primary.opacity(0.55)).frame(width: 7, height: 7)
+                if model.dirty && !hover {
+                    Circle().fill(Theme.ember).frame(width: 7, height: 7)
                 } else if hover || active {
                     Button(action: onClose) {
                         Image(systemName: "xmark").font(.system(size: 8.5, weight: .bold))
@@ -229,18 +264,17 @@ private struct TabChip: View {
             }
             .frame(width: 16, height: 16)
         }
-        .font(.system(size: 12, weight: active ? .semibold : .regular))
-        .foregroundStyle(active ? Color.primary : Color.secondary)
+        .font(.system(size: 12 * scale, weight: active ? .semibold : .regular))
+        .foregroundStyle(active || hover ? Color.primary : Theme.secondaryInk)
         .padding(.leading, 9).padding(.trailing, 5)
         .frame(width: width, height: 26)
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(active ? Color(nsColor: Theme.sheet) : Color.primary.opacity(hover ? 0.06 : 0))
-                .shadow(color: .black.opacity(active ? 0.08 : 0), radius: 1, y: 0.5)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(active ? Color(nsColor: Theme.surfaceRaised) : (hover ? Theme.hoverFill : .clear))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(Color.primary.opacity(active ? 0.1 : 0), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .strokeBorder(active ? Theme.outline : .clear, lineWidth: 1)
         )
         .contentShape(Rectangle())
         .onHover { hover = $0 }
@@ -257,6 +291,6 @@ private struct TabChip: View {
             }
         }
         .help(model.file?.url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") ?? "首页")
-        .animation(.easeOut(duration: 0.12), value: hover)
+        .accessibilityValue(model.dirty ? "未保存" : "")
     }
 }

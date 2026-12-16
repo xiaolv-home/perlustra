@@ -8,11 +8,13 @@ import PerlustraCore
 struct SidebarView: View {
     @ObservedObject var tabs: TabList
     @ObservedObject var browser: FolderBrowser
-    var body: some View { SidebarContent(model: tabs.current, browser: browser) }
+    var body: some View { SidebarContent(model: tabs.current, tab: tabs.current.tab, scale: tabs.labelScale, browser: browser) }
 }
 
 private struct SidebarContent: View {
-    @ObservedObject var model: ViewerModel
+    let model: ViewerModel
+    @ObservedObject var tab: TabSummary
+    let scale: CGFloat
     @ObservedObject var browser: FolderBrowser
     @State private var filter = ""
     @State private var selection: Set<URL> = []
@@ -37,8 +39,8 @@ private struct SidebarContent: View {
             keyedList
         }
         .background(Color(nsColor: Theme.sidebarFill).ignoresSafeArea())
-        .onAppear { select(model.file?.url) }
-        .onChange(of: model.file?.url) { _, u in select(u) }
+        .onAppear { select(tab.file?.url) }
+        .onChange(of: tab.file?.url) { _, u in select(u) }
         .onChange(of: browser.dir) { _, d in
             filter = ""
             arrived = d
@@ -48,15 +50,16 @@ private struct SidebarContent: View {
             guard arrived != nil, arrived == browser.dir else { return }
             arrived = nil
             // Going up selects the folder you came from, like Finder.
-            if let c = cameFrom, items.contains(where: { $0.url == c }) { select(c) } else { select(model.file?.url) }
+            if let c = cameFrom, items.contains(where: { $0.url == c }) { select(c) } else { select(tab.file?.url) }
             cameFrom = nil
         }
     }
 
     private var fileList: some View {
-        List(selection: $selection) {
-            ForEach(filtered) { item in
-                SidebarRow(item: item).tag(item.url)
+        let rows = filtered
+        return List(selection: $selection) {
+            ForEach(rows) { item in
+                SidebarRow(item: item, scale: scale).tag(item.url)
             }
         }
         // Row or empty space: the menu is built for whatever was right-clicked.
@@ -68,8 +71,8 @@ private struct SidebarContent: View {
         // arrow keys, misses clicks on the selected row and can arrive after the click.
         .background(
             ListRowClicks { row in
-                guard filtered.indices.contains(row) else { return }
-                let u = filtered[row].url
+                guard rows.indices.contains(row) else { return }
+                let u = rows[row].url
                 select(u)
                 activate(u)
             }
@@ -368,10 +371,11 @@ private struct ListRowClicks: NSViewRepresentable {
 
 private struct SidebarRow: View {
     let item: FolderBrowser.Item
+    let scale: CGFloat
     var body: some View {
         HStack(spacing: 7) {
             Image(nsImage: IconCache.icon(for: item)).resizable().frame(width: 16, height: 16)
-            Text(item.name).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+            Text(item.name).font(.system(size: 12.5 * scale)).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
             if item.isFolder {
                 Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
@@ -385,19 +389,22 @@ private struct SidebarRow: View {
 /// Folders with their own icon (Desktop, Downloads…) and packages keep it.
 @MainActor
 enum IconCache {
-    private static var byKey: [String: NSImage] = [:]
+    private static let byKey: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 256
+        return cache
+    }()
 
     static func icon(for item: FolderBrowser.Item) -> NSImage {
         let ext = item.url.pathExtension.lowercased()
         let special = item.isFolder ? item.url.path : (ext.isEmpty || ["app", "pages", "numbers", "key"].contains(ext) ? item.url.path : nil)
         let key = special ?? "ext:" + ext
-        if let i = byKey[key] { return i }
+        if let i = byKey.object(forKey: key as NSString) { return i }
         let i =
             special != nil
             ? FileIcons.icon(for: item.url)
             : NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data)
-        if byKey.count > 2000 { byKey.removeAll() }
-        byKey[key] = i
+        byKey.setObject(i, forKey: key as NSString)
         return i
     }
 }

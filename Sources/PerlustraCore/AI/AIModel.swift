@@ -14,12 +14,14 @@ public struct AIEndpoint: Sendable, Equatable {
     public var baseURL: URL
     public var model: String
     public var apiKey: String?
+    public var restrictRedirects: Bool
 
-    public init(proto: AIProtocol, baseURL: URL, model: String, apiKey: String? = nil) {
+    public init(proto: AIProtocol, baseURL: URL, model: String, apiKey: String? = nil, restrictRedirects: Bool = false) {
         self.proto = proto
         self.baseURL = baseURL
         self.model = model
         self.apiKey = apiKey
+        self.restrictRedirects = restrictRedirects
     }
 
     public var isLocal: Bool {
@@ -161,7 +163,7 @@ public enum AIClients {
             AnthropicClient.authorize(&req, e)
         }
         req.timeoutInterval = 8
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await session.data(for: req, delegate: AIHTTP.redirectDelegate(e))
         try AIHTTP.check(resp, data, endpoint: e)
         let ids = AIJSON.parse(data)?["data"]?.array?.compactMap { $0["id"]?.string } ?? []
         return ids.filter { !$0.lowercased().contains("embed") }
@@ -169,9 +171,31 @@ public enum AIClients {
 }
 
 public enum AIHTTP {
+    private final class SameOriginModelRedirects: NSObject, URLSessionTaskDelegate {
+        let endpoint: AIEndpoint
+        init(_ endpoint: AIEndpoint) { self.endpoint = endpoint }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            guard let origin = AIOrigin(endpoint.baseURL), let target = request.url, origin.permits(target),
+                !endpoint.restrictRedirects || FileAccessPolicy.isLoopback(url: target)
+            else { completionHandler(nil); return }
+            completionHandler(request)
+        }
+    }
+
+    fileprivate static func redirectDelegate(_ endpoint: AIEndpoint) -> URLSessionTaskDelegate {
+        SameOriginModelRedirects(endpoint)
+    }
+
     /// Long-running generations: no request timeout beyond the per-chunk idle limit.
     public static let session: URLSession = {
-        let c = URLSessionConfiguration.default
+        let c = URLSessionConfiguration.ephemeral
+        c.urlCache = nil
+        c.httpCookieStorage = nil
+        c.urlCredentialStorage = nil
         c.timeoutIntervalForRequest = 300
         c.timeoutIntervalForResource = 3600
         c.waitsForConnectivity = false
@@ -182,10 +206,11 @@ public enum AIHTTP {
     public static func check(_ resp: URLResponse, _ body: Data, endpoint: AIEndpoint) throws {
         guard let http = resp as? HTTPURLResponse else { return }
         guard !(200..<300).contains(http.statusCode) else { return }
-        let detail =
+        var detail =
             AIJSON.parse(body).flatMap { j in
                 j["error"]?["message"]?.string ?? j["error"]?.string ?? j["message"]?.string
             } ?? String(decoding: body.prefix(300), as: UTF8.self)
+        if let key = endpoint.apiKey, !key.isEmpty { detail = detail.replacingOccurrences(of: key, with: "[API Key]") }
         switch http.statusCode {
         case 401, 403: throw AIError("API Key 不对或没有权限（\(detail)）")
         case 404: throw AIError("找不到模型「\(endpoint.model)」或接口地址不对（\(detail)）")
@@ -215,7 +240,7 @@ public enum AIHTTP {
 
     /// Server-sent events: yields each `data:` payload.
     static func events(_ req: URLRequest, session: URLSession, endpoint: AIEndpoint) async throws -> AsyncThrowingStream<String, Error> {
-        let (bytes, resp) = try await session.bytes(for: req)
+        let (bytes, resp) = try await session.bytes(for: req, delegate: redirectDelegate(endpoint))
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             var body = Data()
             for try await b in bytes { body.append(b); if body.count > 8192 { break } }

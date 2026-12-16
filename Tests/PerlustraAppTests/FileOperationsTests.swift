@@ -17,6 +17,19 @@ struct FileOperationsTests {
         return url
     }
 
+    @MainActor
+    @Test("同目录导航排除子目录，遵循隐藏文件设置和自然顺序")
+    func navigation() throws {
+        let d = try folder()
+        defer { try? FileManager.default.removeItem(at: d) }
+        let tenth = try file("文件10.md", in: d), first = try file("文件1.md", in: d)
+        let hidden = try file(".隐藏.md", in: d)
+        _ = try FileOperations.createFolder(named: "子目录", in: d)
+        let visible = ViewerModel.listSiblings(in: d, showHidden: false)
+        #expect(visible == [first, tenth].map(\.standardizedFileURL))
+        #expect(ViewerModel.listSiblings(in: d, showHidden: true).contains(hidden.standardizedFileURL))
+    }
+
     @Test("重命名不会覆盖已有文件")
     func renameKeepsExisting() throws {
         let d = try folder()

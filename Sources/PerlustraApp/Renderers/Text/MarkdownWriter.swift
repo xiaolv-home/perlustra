@@ -9,6 +9,9 @@ final class MarkdownWriter: NSObject {
     let webView: PerlustraWebView
     /// Latest text the editor reported (a moment behind typing; `value()` is exact).
     private(set) var text: String
+    var onPendingChange: (() -> Void)?
+    private(set) var pendingChange = false
+    private var revision = 0
     var onChange: ((String) -> Void)?
     var onToggleSource: (() -> Void)?
     var onLink: ((String) -> Void)?
@@ -30,6 +33,8 @@ final class MarkdownWriter: NSObject {
 
     static func make(text: String, folder: URL, mode: Mode, outline: Bool, navigator: WebNavigator) async throws -> MarkdownWriter {
         let wv = try await WebFactory.make(javaScript: true, fileRoot: folder)
+        MarkdownTableClipboard.install(on: wv)
+        wv.acceptsInactiveClicks = true
         wv.acceptsFileDrops = true
         let w = MarkdownWriter(webView: wv, text: text, folder: folder)
         let b = WriterBridge(writer: w)
@@ -62,6 +67,19 @@ final class MarkdownWriter: NSObject {
     // MARK: Commands
 
     /// The exact text now (waits for the editor).
+    /// A failed bridge read must never be mistaken for the last cached revision on save.
+    func snapshot() async throws -> String {
+        guard let result = try await webView.evaluateJavaScript("perlustraWriter.snapshot()") as? [String: Any],
+            let exact = result["text"] as? String, let captured = result["revision"] as? Int
+        else { throw SaveError("无法读取编辑器的最新内容") }
+        // Another input can arrive over the message bridge while this reply is in flight.
+        guard captured >= revision else { throw SaveError("内容已更新，请再次保存") }
+        revision = captured
+        text = exact
+        pendingChange = false
+        return exact
+    }
+
     func value() async -> String {
         if let s = try? await webView.evaluateJavaScript("perlustraWriter.value()") as? String { text = s }
         return text
@@ -108,8 +126,16 @@ final class MarkdownWriter: NSObject {
     fileprivate func received(_ body: [String: Any]) async -> Any? {
         switch body["type"] as? String {
         case "ready": markReady()
+        case "pending":
+            guard let next = body["revision"] as? Int, next > revision else { return nil }
+            revision = next
+            pendingChange = true
+            onPendingChange?()
         case "change":
-            if let s = body["markdown"] as? String, s != text {
+            guard let next = body["revision"] as? Int, next >= revision else { return nil }
+            revision = next
+            if let s = body["markdown"] as? String, pendingChange || s != text {
+                pendingChange = false
                 text = s
                 onChange?(s)
             }
@@ -151,7 +177,6 @@ final class MarkdownWriter: NSObject {
     private func savePicture(_ data: Data, name: String) -> String? {
         let fm = FileManager.default
         let folder = documentFolder.appendingPathComponent("assets", isDirectory: true)
-        do { try fm.createDirectory(at: folder, withIntermediateDirectories: true) } catch { return nil }
         var base = (name as NSString).deletingPathExtension.replacingOccurrences(of: "/", with: "-")
         var ext = (name as NSString).pathExtension.lowercased()
         if ext.isEmpty { ext = "png" }
@@ -167,7 +192,7 @@ final class MarkdownWriter: NSObject {
             url = folder.appendingPathComponent("\(base)-\(n).\(ext)")
             n += 1
         }
-        guard (try? data.write(to: url)) != nil else { return nil }
+        guard (try? MarkdownFileStore.writePicture(data, named: url.lastPathComponent, under: documentFolder)) != nil else { return nil }
         return "assets/" + url.lastPathComponent
     }
 }
