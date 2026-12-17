@@ -1,5 +1,5 @@
-import SwiftUI
 import PerlustraCore
+import SwiftUI
 
 struct SpreadsheetEditBar: View {
     @ObservedObject var r: SpreadsheetRenderer
@@ -121,18 +121,19 @@ extension SpreadsheetRenderer {
         for row in rows where row < sheet.rows.count {
             for col in cols where col < sheet.rows[row].count {
                 let key = Sheet.key(row, col)
-                let cell = sheet.cell(row, col), oldFormula = sheet.formulas[key]
-                let old = oldFormula ?? cell.editText
+                let cell = sheet.cell(row, col)
+                let oldFormula = sheet.formulas[key]
+                let old = sheet.cellInput(row: row, column: col)
                 let new = old.replacingOccurrences(of: query, with: replacement, options: .caseInsensitive)
                 guard old != new else { continue }
-                let value: CellValue, formula: String?
                 if oldFormula == nil, case .text = cell {
-                    value = new.isEmpty ? .empty : .text(new)
-                    formula = nil
+                    changes.append(
+                        CellChange(
+                            sheet: sheetIndex, row: row, col: col, value: new.isEmpty ? .empty : .text(new),
+                            formula: nil))
                 } else {
-                    (value, formula) = doc.parseInput(new, sheet: sheetIndex, row: row, col: col)
+                    changes.append(doc.inputChange(new, sheet: sheetIndex, row: row, col: col))
                 }
-                changes.append(CellChange(sheet: sheetIndex, row: row, col: col, value: value, formula: formula))
             }
         }
         apply(changes, name: "替换内容")

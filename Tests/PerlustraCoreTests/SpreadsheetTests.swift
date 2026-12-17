@@ -240,7 +240,11 @@ struct SpreadsheetReaderTests {
         try put("xl/worksheets/sheet1.xml", sheet)
         let url = dir.appendingPathComponent("shared.xlsx")
         try Zip.pack(directory: pkg, to: url)
-        let sh = try SpreadsheetReader.readXLSX(url: url).sheets[0]
+        let preview = try SpreadsheetReader.readXLSX(url: url)
+        let sh = preview.sheets[0]
+        #expect(throws: SpreadsheetError.self) {
+            try SpreadsheetDocument(workbook: preview).write(to: dir.appendingPathComponent("unsafe.xlsx"), base: url, sheet: 0)
+        }
         #expect(sh.formulas[Sheet.key(0, 0)] == "=A1+1")
         #expect(sh.formulas[Sheet.key(1, 0)] == "=A2+1")
         #expect(sh.rows.count > 2)

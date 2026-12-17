@@ -164,16 +164,15 @@ final class MarkdownWriter: NSObject {
         panel.beginSheetModal(for: window) { [weak self] resp in
             guard let self, resp == .OK else { return }
             for url in panel.urls {
-                guard let data = try? Data(contentsOf: url), let path = self.savePicture(data, name: url.lastPathComponent) else { continue }
-                let link = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
-                self.insert("![\(url.deletingPathExtension().lastPathComponent)](\(link))")
+                guard let data = try? Data(contentsOf: url), let markdown = self.savePicture(data, name: url.lastPathComponent) else { continue }
+                self.insert(markdown)
             }
             self.focus()
         }
     }
 
     /// Saves a pasted picture as assets/<name> beside the document (a free name if taken) and
-    /// returns the relative path to link.
+    /// returns a Markdown image with a relative link.
     private func savePicture(_ data: Data, name: String) -> String? {
         let fm = FileManager.default
         let folder = documentFolder.appendingPathComponent("assets", isDirectory: true)
@@ -193,7 +192,7 @@ final class MarkdownWriter: NSObject {
             n += 1
         }
         guard (try? MarkdownFileStore.writePicture(data, named: url.lastPathComponent, under: documentFolder)) != nil else { return nil }
-        return "assets/" + url.lastPathComponent
+        return MarkdownFileStore.pictureMarkdown(named: url.lastPathComponent, label: (name as NSString).deletingPathExtension)
     }
 }
 
@@ -224,7 +223,7 @@ private final class WriterBridge: NSObject, WKScriptMessageHandlerWithReply {
         _ controller: WKUserContentController, didReceive message: WKScriptMessage,
         replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
     ) {
-        guard let body = message.body as? [String: Any] else { replyHandler(nil, nil); return }
+        guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any] else { replyHandler(nil, nil); return }
         _ = MainActor.assumeIsolated {
             Task { @MainActor [weak self] in
                 let reply = await self?.writer?.received(body)

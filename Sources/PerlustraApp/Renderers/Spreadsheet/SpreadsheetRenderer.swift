@@ -168,6 +168,7 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
             } else {
                 wb = try SpreadsheetReader.readXLSX(url: source)
             }
+            try wb.requireCompleteContent()
             return (wb, version)
         }.value
         sourceVersion = version

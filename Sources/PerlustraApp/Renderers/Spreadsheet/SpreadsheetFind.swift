@@ -16,6 +16,7 @@ private struct SpreadsheetMatches: Sendable {
                 let key = Sheet.key(row, col)
                 guard
                     sheet.formulas[key]?.localizedCaseInsensitiveContains(query) == true
+                        || sheet.delimitedLiterals[key]?.localizedCaseInsensitiveContains(query) == true
                         || (!value.isEmpty
                             && (value.display.localizedCaseInsensitiveContains(query)
                                 || (workbook.style(index, row, col)?.numberFormat != nil

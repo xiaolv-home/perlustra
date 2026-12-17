@@ -95,7 +95,7 @@ public enum XLSXPatcher {
         defer { try? FileManager.default.removeItem(at: tmp) }
         try Zip.pack(directory: work, to: tmp)
         // Sanity check: the result must read back before it replaces anything.
-        _ = try SpreadsheetReader.readXLSX(url: tmp)
+        try SpreadsheetReader.readXLSX(url: tmp).requireCompleteContent()
         try AtomicWrite.replace(dest, with: tmp)
     }
 
@@ -460,7 +460,7 @@ public enum XLSXWriter {
         let tmp = AtomicWrite.tempNear(dest, ext: "xlsx")
         defer { try? FileManager.default.removeItem(at: tmp) }
         try Zip.pack(directory: work, to: tmp)
-        _ = try SpreadsheetReader.readXLSX(url: tmp)
+        try SpreadsheetReader.readXLSX(url: tmp).requireCompleteContent()
         try AtomicWrite.replace(dest, with: tmp)
     }
 }
@@ -469,29 +469,42 @@ public enum XLSXWriter {
 
 public enum CSVWriter {
     public static func text(rows: [[CellValue]], delimiter: UInt8, crlf: Bool) -> String {
-        let d = Character(UnicodeScalar(delimiter))
-        let nl = crlf ? "\r\n" : "\n"
-        return rows.map { row in
-            row.map { v -> String in
-                var s: String
-                switch v {
-                case .number: s = v.editText
-                case .date(let x): s = CellValue.formatDate(x)
-                default: s = v.display
+        let format = CSVFormat(delimiter: delimiter, encoding: .utf8, bom: false, crlf: crlf)
+        return text(rows: rows, format: format, literals: [:])
+    }
+
+    private static func text(rows: [[CellValue]], format: CSVFormat, literals: [Int: String])
+        -> String
+    {
+        let delimiter = format.delimiter
+        let separator = String(UnicodeScalar(delimiter))
+        var output = ""
+        for (r, row) in rows.enumerated() {
+            if r > 0 { output += format.lineEnding }
+            for (c, value) in row.enumerated() {
+                if c > 0 { output += separator }
+                let field = literals[Sheet.key(r, c)] ?? value.editText
+                // CRLF is a single Swift Character. Test its bytes, as in the parser.
+                if field.utf8.contains(where: { $0 == delimiter || $0 == 34 || $0 == 10 || $0 == 13 })
+                    || (field.isEmpty && row.count == 1 && r == rows.count - 1 && !format.endsWithNewline)
+                {
+                    output += "\"" + field.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+                } else {
+                    output += field
                 }
-                if s.contains(d) || s.contains("\"") || s.contains("\n") || s.contains("\r") {
-                    s = "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-                }
-                return s
-            }.joined(separator: String(d))
-        }.joined(separator: nl) + nl
+            }
+        }
+        if format.endsWithNewline && !rows.isEmpty { output += format.lineEnding }
+        return output
     }
 
     /// Writes with the given format. Returns false if the text needed a fallback to UTF-8
     /// because the original encoding (e.g. GBK) cannot represent some characters.
     @discardableResult
-    public static func write(rows: [[CellValue]], format: CSVFormat, to dest: URL) throws -> Bool {
-        let s = text(rows: rows, delimiter: format.delimiter, crlf: format.crlf)
+    public static func write(
+        rows: [[CellValue]], format: CSVFormat, to dest: URL, literals: [Int: String] = [:]
+    ) throws -> Bool {
+        let s = text(rows: rows, format: format, literals: literals)
         var data: Data
         var kept = true
         if let d = s.data(using: format.encoding, allowLossyConversion: false) {
@@ -501,6 +514,8 @@ public enum CSVWriter {
                 case .utf8: data = Data([0xEF, 0xBB, 0xBF]) + data
                 case .utf16LittleEndian: data = Data([0xFF, 0xFE]) + data
                 case .utf16BigEndian: data = Data([0xFE, 0xFF]) + data
+                case .utf32LittleEndian: data = Data([0xFF, 0xFE, 0, 0]) + data
+                case .utf32BigEndian: data = Data([0, 0, 0xFE, 0xFF]) + data
                 default: break
                 }
             }

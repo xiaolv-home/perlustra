@@ -86,6 +86,31 @@ struct SpreadsheetSavingSafetyTests {
         #expect(try Data(contentsOf: original) == external)
     }
 
+    @Test("按内容识别的文本表格原位保存保持原格式，明确另存 Excel 时生成工作簿")
+    func detectedDelimitedFile() async throws {
+        let folder = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let original = folder.appendingPathComponent("数据")
+        let originalText = "id,name,rate\r\n001,old,12.50%\r\n002,next,5.5%"
+        try Data(originalText.utf8).write(to: original)
+        let renderer = SpreadsheetRenderer()
+        let host = SaveSafetyHost()
+        _ = try await renderer.makeView(for: FileContext(url: original), host: host)
+        defer { renderer.cleanup() }
+        renderer.searchText = "12.50%"
+        renderer.runSearch()
+        await renderer.searchTask?.value
+        #expect(renderer.address == "C2")
+        renderer.writeCell(row: 1, col: 1, input: "新值")
+        let saved = await withCheckedContinuation { result in renderer.save { result.resume(returning: $0) } }
+        #expect(saved)
+        #expect(try Data(contentsOf: original) == Data(originalText.replacingOccurrences(of: "old", with: "新值").utf8))
+        let copy = folder.appendingPathComponent("副本.xlsx")
+        let exported = await withCheckedContinuation { result in renderer.write(to: copy, reopen: false) { result.resume(returning: $0) } }
+        #expect(exported)
+        #expect(try SpreadsheetReader.readXLSX(url: copy).sheets[0].cell(1, 2) == .number(0.125))
+    }
+
     private func makeFolder() throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

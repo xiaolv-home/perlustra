@@ -1,7 +1,7 @@
 import AppKit
-import SwiftUI
 import PerlustraCore
 import Quartz
+import SwiftUI
 
 /// The grid's questions and clicks, and what a new selection does to the formula bar.
 extension SpreadsheetRenderer {
@@ -83,7 +83,7 @@ extension SpreadsheetRenderer {
         address = Sheet.columnName(max(0, active.col)) + (active.row < visible.count ? "\(visible[active.row] + 1)" : "")
         if active.row < visible.count {
             let sr = visible[active.row]
-            formulaText = sheet.formulas[Sheet.key(sr, active.col)] ?? sheet.cell(sr, active.col).editText
+            formulaText = sheet.cellInput(row: sr, column: active.col)
         } else {
             formulaText = ""
         }

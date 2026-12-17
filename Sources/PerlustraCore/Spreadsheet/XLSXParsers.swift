@@ -1,9 +1,22 @@
 import Foundation
 
+/// XMLParser delivers a valid prefix to its delegate even when a part is truncated.
+/// Only return parsed workbook data after the entire part has been accepted.
+enum XLSXPart {
+    static func read<T: XMLParserDelegate>(_ data: Data, _ part: String, into delegate: T) throws -> T {
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        guard parser.parse(), parser.parserError == nil else {
+            throw SpreadsheetError(message: "工作簿内容不完整（\(part)），无法安全编辑")
+        }
+        return delegate
+    }
+}
+
 final class RelsParser: NSObject, XMLParserDelegate {
     var map: [String: String] = [:]
-    static func parse(_ d: Data) -> [String: String] {
-        let p = RelsParser(); let x = XMLParser(data: d); x.delegate = p; x.parse(); return p.map
+    static func parse(_ d: Data) throws -> [String: String] {
+        try XLSXPart.read(d, "workbook.xml.rels", into: RelsParser()).map
     }
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String: String] = [:]) {
         if name == "Relationship", let id = a["Id"], let t = a["Target"] { map[id] = t }
@@ -16,8 +29,8 @@ final class WorkbookParser: NSObject, XMLParserDelegate {
     /// Index into every sheet of the file, hidden ones included.
     var activeTab = 0
     var structureLocked = false
-    static func parsed(_ d: Data) -> WorkbookParser {
-        let p = WorkbookParser(); let x = XMLParser(data: d); x.delegate = p; x.parse(); return p
+    static func parsed(_ d: Data) throws -> WorkbookParser {
+        try XLSXPart.read(d, "workbook.xml", into: WorkbookParser())
     }
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String: String] = [:]) {
         if name == "workbookProtection" { structureLocked = ["1", "true"].contains(a["lockStructure"] ?? "") }
@@ -83,8 +96,9 @@ final class SharedStringsParser: NSObject, XMLParserDelegate {
     private var reader: RichRunReader
     init(color: @escaping ([String: String]) -> RGBA?) { reader = RichRunReader(color: color) }
 
-    static func parse(_ d: Data, color: @escaping ([String: String]) -> RGBA?) -> (items: [String], rich: [Int: [RichRun]]) {
-        let p = SharedStringsParser(color: color); let x = XMLParser(data: d); x.delegate = p; x.parse(); return (p.items, p.rich)
+    static func parse(_ d: Data, color: @escaping ([String: String]) -> RGBA?) throws -> (items: [String], rich: [Int: [RichRun]]) {
+        let p = try XLSXPart.read(d, "sharedStrings.xml", into: SharedStringsParser(color: color))
+        return (p.items, p.rich)
     }
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String: String] = [:]) {
         switch name {
@@ -168,9 +182,8 @@ final class StylesParser: NSObject, XMLParserDelegate {
     }
 
     /// The parser after reading styles.xml, so its colour lookup knows the file's own palette.
-    static func parsed(_ d: Data, theme: [RGBA]) -> StylesParser {
-        let p = StylesParser(theme: theme); let x = XMLParser(data: d); x.delegate = p; x.parse()
-        return p
+    static func parsed(_ d: Data, theme: [RGBA]) throws -> StylesParser {
+        try XLSXPart.read(d, "styles.xml", into: StylesParser(theme: theme))
     }
 
     static func isDateFormat(_ code: String) -> Bool {

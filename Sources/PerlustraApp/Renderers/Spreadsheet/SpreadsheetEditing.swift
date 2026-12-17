@@ -1,6 +1,6 @@
 import AppKit
-import UniformTypeIdentifiers
 import PerlustraCore
+import UniformTypeIdentifiers
 
 /// In-place editing, undo of cell edits, and writing the document to disk.
 extension SpreadsheetRenderer {
@@ -59,13 +59,12 @@ extension SpreadsheetRenderer {
     }
 
     private func cellInput(row: Int, col: Int) -> String {
-        sheet.formulas[Sheet.key(row, col)] ?? sheet.cell(row, col).editText
+        sheet.cellInput(row: row, column: col)
     }
 
     func writeCell(row: Int, col: Int, input: String) {
         guard input != cellInput(row: row, col: col) else { return }
-        let (v, f) = doc.parseInput(input, sheet: sheetIndex, row: row, col: col)
-        apply([CellChange(sheet: sheetIndex, row: row, col: col, value: v, formula: f)], name: "编辑单元格")
+        apply([doc.inputChange(input, sheet: sheetIndex, row: row, col: col)], name: "编辑单元格")
     }
 
     func gridClearSelection() {

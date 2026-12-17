@@ -195,6 +195,13 @@ public struct Sheet: Sendable {
     /// Cells whose text mixes formats (part red, part bold…), keyed like `styleIDs`.
     /// Plain cells are not listed; the cell's own style applies to them.
     public var richText: [Int: [RichRun]] = [:]
+    /// Only CSV numbers whose original spelling differs from their numeric representation.
+    public internal(set) var delimitedLiterals: [Int: String] = [:]
+
+    public func cellInput(row: Int, column: Int) -> String {
+        let key = Self.key(row, column)
+        return formulas[key] ?? delimitedLiterals[key] ?? cell(row, column).editText
+    }
     /// Data bars and colour scales (see ConditionalFormatting.evaluate).
     public var conditionalFormats: [ConditionalFormat] = []
     /// Conditional formats Perlustra does not draw (cell rules, icon sets…).
@@ -277,6 +284,12 @@ public struct Workbook: Sendable {
     public var notes: [String] = []
     /// How a delimited source was written, so saving keeps the same bytes conventions.
     public var csv: CSVFormat?
+    var omittedContent = false
+
+    /// A bounded preview can be read but must never become the basis for editing or saving.
+    public func requireCompleteContent() throws {
+        if omittedContent { throw SpreadsheetError(message: "部分工作表或单元格未能完整读取，无法安全编辑") }
+    }
     /// The sheet the file opens on (Excel's active tab).
     public var activeSheet = 0
     public var structureLocked = false
@@ -290,6 +303,9 @@ public struct Workbook: Sendable {
 
     /// Display text honouring the cell's number format, plus a colour from [Red]-style sections.
     public func formatted(_ sheet: Int, _ r: Int, _ c: Int) -> NumberFormat.Result {
+        if csv != nil, let literal = sheets[sheet].delimitedLiterals[Sheet.key(r, c)] {
+            return NumberFormat.Result(text: literal, color: nil)
+        }
         let v = sheets[sheet].cell(r, c)
         guard let fmt = style(sheet, r, c)?.numberFormat else { return NumberFormat.Result(text: v.display, color: nil) }
         return NumberFormat.format(v, code: fmt)
@@ -304,8 +320,16 @@ public struct CSVFormat: Sendable, Equatable {
     public var delimiter: UInt8
     public var encoding: String.Encoding
     public var bom: Bool
-    public var crlf: Bool
+    public var lineEnding: String
+    public var endsWithNewline = true
+    public var crlf: Bool {
+        get { lineEnding == "\r\n" }
+        set { lineEnding = newValue ? "\r\n" : "\n" }
+    }
     public init(delimiter: UInt8, encoding: String.Encoding, bom: Bool, crlf: Bool) {
-        self.delimiter = delimiter; self.encoding = encoding; self.bom = bom; self.crlf = crlf
+        self.delimiter = delimiter
+        self.encoding = encoding
+        self.bom = bom
+        self.lineEnding = crlf ? "\r\n" : "\n"
     }
 }

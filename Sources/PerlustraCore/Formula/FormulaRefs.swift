@@ -337,6 +337,7 @@ extension Workbook {
             return m.r0 == m.r1 && m.c0 == m.c1 ? nil : m
         }
         s.richText = remap(s.richText)
+        s.delimitedLiterals = remap(s.delimitedLiterals)
         // Conditional formats cover the same cells as before (growing or shrinking with them).
         for i in s.conditionalFormats.indices {
             s.conditionalFormats[i].ranges = s.conditionalFormats[i].ranges.compactMap { m in

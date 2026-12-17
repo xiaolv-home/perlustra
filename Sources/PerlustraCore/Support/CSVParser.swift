@@ -10,19 +10,24 @@ public struct CSVParser {
     private var inQuotes = false
     private var quoteSeenInQuotes = false
     private var lastWasCR = false
+    private(set) var firstLineEnding: String?
+    private(set) var decodingFailed = false
+    var hasUnclosedQuote: Bool { inQuotes && !quoteSeenInQuotes }
 
     public init(delimiter: UInt8, encoding: String.Encoding = .utf8) {
         self.delimiter = delimiter
         self.encoding = encoding
     }
 
-    private func decodeField(_ bytes: [UInt8]) -> String {
-        if encoding == .utf8 { return String(decoding: bytes, as: UTF8.self) }
-        return String(bytes: bytes, encoding: encoding) ?? String(decoding: bytes, as: UTF8.self)
+    private mutating func decodeField(_ bytes: [UInt8]) -> String {
+        if let text = String(bytes: bytes, encoding: encoding) { return text }
+        decodingFailed = true
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private mutating func endField() {
-        row.append(decodeField(field))
+        let decoded = decodeField(field)
+        row.append(decoded)
         field.removeAll(keepingCapacity: true)
     }
 
@@ -46,6 +51,13 @@ public struct CSVParser {
                         continue
                     }
                 }
+                if firstLineEnding == nil {
+                    if lastWasCR {
+                        firstLineEnding = c == 0x0A ? "\r\n" : "\r"
+                    } else if c == 0x0A {
+                        firstLineEnding = "\n"
+                    }
+                }
                 if c == delimiter {
                     endField(); lastWasCR = false
                 } else if c == 0x0A {
@@ -66,8 +78,14 @@ public struct CSVParser {
 
     /// Flushes the final row (file without trailing newline).
     public mutating func finish() -> [String]? {
-        if quoteSeenInQuotes { inQuotes = false; quoteSeenInQuotes = false }
-        if field.isEmpty && row.isEmpty { return nil }
+        if firstLineEnding == nil && lastWasCR { firstLineEnding = "\r" }
+        // An explicitly quoted empty field ("") is a record even at EOF.
+        let quoted = quoteSeenInQuotes
+        if quoted {
+            inQuotes = false
+            quoteSeenInQuotes = false
+        }
+        if !quoted && field.isEmpty && row.isEmpty { return nil }
         endField()
         let r = row
         row.removeAll()

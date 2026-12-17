@@ -272,7 +272,8 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
                 action: NoticeAction(title: "在浏览器中打开") { NSWorkspace.shared.open(u) })
             return
         }
-        let path = (href.removingPercentEncoding ?? href).components(separatedBy: "#")[0]
+        let encoded = String(href.prefix { $0 != "#" })
+        let path = encoded.removingPercentEncoding ?? encoded
         guard !path.isEmpty else { return }
         let target = path.hasPrefix("/") ? URL(fileURLWithPath: path) : folder.appendingPathComponent(path)
         if let inside = FileAccessPolicy.fileInsideRoot(target, root: folder) {

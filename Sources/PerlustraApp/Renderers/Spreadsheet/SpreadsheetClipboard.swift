@@ -22,6 +22,7 @@ struct GridClipboard {
         let formula: String?
         let style: Int
         let runs: [RichRun]?
+        let delimitedLiteral: String?
         let isMergeCovered: Bool
 
         func hasContent(for mode: GridPasteMode) -> Bool {
@@ -41,8 +42,10 @@ extension SpreadsheetRenderer {
     func copiedCell(row: Int, col: Int) -> GridClipboard.Cell {
         let key = Sheet.key(row, col)
         return .init(
-            row: row, col: col, value: sheet.cell(row, col), formula: sheet.formulas[key], style: sheet.styleID(row: row, column: col),
-            runs: sheet.richText[key], isMergeCovered: mergeCovered.contains(key))
+            row: row, col: col, value: sheet.cell(row, col), formula: sheet.formulas[key],
+            style: sheet.styleID(row: row, column: col),
+            runs: sheet.richText[key], delimitedLiteral: sheet.delimitedLiterals[key],
+            isMergeCovered: mergeCovered.contains(key))
     }
 
     func gridCopy() { _ = copyCells(cut: false) }
@@ -82,8 +85,12 @@ extension SpreadsheetRenderer {
     }
 
     func pasteCell(_ source: GridClipboard.Cell, row: Int, col: Int, shift: Bool) -> CellChange {
-        let formula = source.formula.map { shift ? FormulaRefs.shifted($0, rows: row - source.row, cols: col - source.col) : $0 }
-        return CellChange(sheet: sheetIndex, row: row, col: col, value: source.value, formula: formula, richText: source.runs)
+        let formula = source.formula.map {
+            shift ? FormulaRefs.shifted($0, rows: row - source.row, cols: col - source.col) : $0
+        }
+        return CellChange(
+            sheet: sheetIndex, row: row, col: col, value: source.value, formula: formula,
+            richText: source.runs, delimitedLiteral: source.delimitedLiteral)
     }
 
     private var currentClipboard: GridClipboard? {
@@ -170,16 +177,19 @@ extension SpreadsheetRenderer {
                         case .values:
                             // Dates have a numeric value in Excel; their appearance comes from the destination format.
                             let value = source.value.strictNumber.map(CellValue.number) ?? source.value
-                            changes[key] = CellChange(sheet: sheetIndex, row: row, col: col, value: value, formula: nil)
+                            changes[key] = CellChange(
+                                sheet: sheetIndex, row: row, col: col, value: value, formula: nil,
+                                delimitedLiteral: source.delimitedLiteral)
                         case .formats:
                             styles[key] = source.style
                         }
                     } else if let field {
-                        let (value, formula) = doc.parseInput(field, sheet: sheetIndex, row: row, col: col)
-                        if mode == .values && formula != nil {
-                            changes[key] = CellChange(sheet: sheetIndex, row: row, col: col, value: .text(field), formula: nil)
+                        let change = doc.inputChange(field, sheet: sheetIndex, row: row, col: col)
+                        if mode == .values && change.formula != nil {
+                            changes[key] = CellChange(
+                                sheet: sheetIndex, row: row, col: col, value: .text(field), formula: nil)
                         } else {
-                            changes[key] = CellChange(sheet: sheetIndex, row: row, col: col, value: value, formula: formula)
+                            changes[key] = change
                         }
                     }
                 }
@@ -218,7 +228,9 @@ extension SpreadsheetRenderer {
         let before = snapshot()
         let content = changes.values.filter { ch in
             let key = Sheet.key(ch.row, ch.col)
-            return sheet.cell(ch.row, ch.col) != ch.value || sheet.formulas[key] != ch.formula || sheet.richText[key] != ch.richText
+            return sheet.cell(ch.row, ch.col) != ch.value || sheet.formulas[key] != ch.formula
+                || sheet.richText[key] != ch.richText
+                || sheet.delimitedLiterals[key] != ch.delimitedLiteral
         }
         var changed = !content.isEmpty
         if changed { doc.apply(content) }

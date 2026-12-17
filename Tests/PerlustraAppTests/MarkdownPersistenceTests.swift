@@ -12,6 +12,22 @@ struct MarkdownPersistenceTests {
         #expect(MarkdownCounter.measure("") == .init(lines: 1, chars: 0))
     }
 
+    @Test("带括号、空格和百分号的草稿图片随文档保存")
+    func pictureName() throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let draft = root.appendingPathComponent("draft")
+        let dest = root.appendingPathComponent("dest")
+        let name = "图 [一] (1)#?%20.png"
+        let data = Data([1, 2, 3])
+        try MarkdownFileStore.writePicture(data, named: name, under: draft)
+        let link = try #require(MarkdownFileStore.pictureMarkdown(named: name, label: "图[一]\n1"))
+        #expect(link.hasPrefix("![图\\[一\\] 1](assets/"))
+        #expect(link.hasSuffix("%281%29%23%3F%2520.png)"))
+        try MarkdownFileStore.copyAssets(in: link, from: draft, to: dest)
+        #expect(try Data(contentsOf: dest.appendingPathComponent("assets").appendingPathComponent(name)) == data)
+    }
+
     private func directory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

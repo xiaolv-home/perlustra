@@ -61,8 +61,8 @@
         r.onload = () => resolve(String(r.result).split(",")[1] || "");
         r.readAsDataURL(file);
       });
-      const path = await bridge.postMessage({ type: "image", name: file.name || "image.png", data });
-      if (path) editor.insertValue(`![${file.name ? file.name.replace(/\.[^.]+$/, "") : ""}](${encodeURI(path)})`);
+      const markdown = await bridge.postMessage({ type: "image", name: file.name || "image.png", data });
+      if (markdown) editor.insertValue(markdown);
     }
     scheduleChange();
     return null;
@@ -133,16 +133,18 @@
   const vd = () => editor && editor.vditor;
   const area = () => vd() && vd()[mode] && vd()[mode].element;
 
+  function recordUndo() {
+    const state = vd(), history = state.undo;
+    // Vditor records the caret as a wbr. A move between cells is not an edit.
+    const previous = history[state.currentMode].lastText.replaceAll("<wbr>", "");
+    const current = history.addCaret(state, true).replaceAll("<wbr>", "");
+    if (current !== previous) history.addToUndoStack(state);
+  }
+
   const tableTools = window.installWriterTableTools({
     area: () => mode === "ir" ? area() : null,
     parseMarkdown: (markdown) => vd().lute.Md2VditorIRDOM(markdown),
-    recordUndo: () => {
-      const state = vd(), history = state.undo;
-      // Vditor records the caret as a wbr. A move between cells is not an edit.
-      const previous = history[state.currentMode].lastText.replaceAll("<wbr>", "");
-      const current = history.addCaret(state, true).replaceAll("<wbr>", "");
-      if (current !== previous) history.addToUndoStack(state);
-    },
+    recordUndo,
     didEdit: () => { scheduleChange(); refreshMarks(); },
     copyTable: (table) => copyWriterTable(table)
   });
@@ -555,24 +557,34 @@
 
   const search = { query: "", ranges: [], index: -1 };
 
-  /// Every match in the text as it reads: not rendered previews (their source is searched
-  /// instead), and not the marks hidden around formatted text.
-  function matches(query) {
-    const root = area(), found = [];
-    if (!root || !query) return found;
-    const needle = query.toLowerCase();
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode(node) {
-      const p = node.parentElement;
-      if (p.closest(".vditor-ir__preview")) return NodeFilter.FILTER_REJECT;
-      const marker = p.closest(".vditor-ir__marker");
-      return marker && !marker.closest(".vditor-ir__marker--pre") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
-    } });
+  // Search and replace share the same text nodes. Markdown syntax, link targets
+  // and rendered duplicates of a code block must never be replacement targets.
+  function* searchableText() {
+    const root = area();
+    if (!root) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     while (walker.nextNode()) {
-      const hay = walker.currentNode.data.toLowerCase();
-      for (let at = hay.indexOf(needle); at >= 0; at = hay.indexOf(needle, at + needle.length)) {
+      const node = walker.currentNode, p = node.parentElement;
+      if (p.closest('.vditor-ir__preview, [data-type$="-marker"]')) continue;
+      const marker = p.closest(".vditor-ir__marker");
+      if (!marker || marker.closest(".vditor-ir__marker--pre")) yield node;
+    }
+  }
+
+  function literalPattern(query) {
+    // Match the original string. Lowercasing can shift UTF-16 offsets (e.g. İ).
+    return new RegExp(query.replace(/[.*+?^\${}()|[\]\\]/g, "\\$&"), "giu");
+  }
+
+  function matches(query) {
+    const found = [];
+    if (!query) return found;
+    const pattern = literalPattern(query);
+    for (const node of searchableText()) {
+      for (const hit of node.data.matchAll(pattern)) {
         const r = document.createRange();
-        r.setStart(walker.currentNode, at);
-        r.setEnd(walker.currentNode, at + needle.length);
+        r.setStart(node, hit.index);
+        r.setEnd(node, hit.index + hit[0].length);
         found.push(r);
       }
     }
@@ -582,7 +594,9 @@
   function paintSearch() {
     if (!highlights) return;
     const current = search.ranges[search.index];
-    highlights.set("perlustra-find", new Highlight(...search.ranges.filter((r) => r !== current)));
+    const others = new Highlight();
+    for (const range of search.ranges) if (range !== current) others.add(range);
+    highlights.set("perlustra-find", others);
     const currentMark = current ? new Highlight(current) : new Highlight();
     currentMark.priority = 2;
     highlights.set("perlustra-find-current", currentMark);
@@ -641,23 +655,38 @@
     search.ranges = matches(query);
     const count = search.ranges.length;
     // A replacement that contains the query must not be found again.
-    const skip = replacement.toLowerCase().includes(query.toLowerCase()) ? 1 : 0;
+    const skip = Array.from(replacement.matchAll(literalPattern(query))).length;
     search.index = count ? (at + skip) % count : -1;
     showCurrentMatch(true);
     return [search.index + 1, count];
   }
 
-  /// One undoable step over the Markdown. Link and picture addresses are left alone.
   function replaceAll(query, replacement) {
-    const needle = new RegExp(query.replace(/[.*+?^\${}()|[\]\\]/g, "\\$&"), "gi");
-    let n = 0;
-    const out = markdownValue().split(/(\]\([^)\n]*\))/).map((part, i) =>
-      i % 2 ? part : part.replace(needle, () => { n += 1; return replacement; })).join("");
-    if (n) { editor.setValue(out, false); scheduleChange(); }
+    if (!query || !editor) return 0;
+    const pattern = literalPattern(query);
+    // Saving the caret for undo can split a text node. Do it before taking any
+    // references for the batch, then join the two sides of the caret again.
+    recordUndo();
+    area().normalize();
+    let count = 0;
+    const edits = [];
+    for (const node of searchableText()) {
+      const text = node.data.replace(pattern, () => { count += 1; return replacement; });
+      if (text !== node.data) edits.push([node, text]);
+    }
+    if (edits.length) {
+      for (const [node, text] of edits) node.data = text;
+      // Refresh code previews and record the batch in Vditor as a single edit.
+      editor.setValue(markdownValue(), false);
+      // Vditor defers its own history update. Immediate Cmd-Z must undo this batch.
+      recordUndo();
+      scheduleChange();
+    }
+    search.query = query;
     search.ranges = matches(query);
     search.index = search.ranges.length ? 0 : -1;
     paintSearch();
-    return n;
+    return count;
   }
 
   function endSearch() {

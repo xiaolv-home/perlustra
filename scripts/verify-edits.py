@@ -42,14 +42,46 @@ def verify(folder: Path) -> None:
     require(reopened, "苹果")
     require(reopened, "42")
 
+    article = folder / "writer.md"
+    article.write_text(
+        "**sales** 与 *斜体*，乘法 1 * 2 İ。\n\n"
+        "| 字段 | 内容 |\n| --- | --- |\n| sales | 示例 |\n\n"
+        "[sales](https://example.invalid/sales)\n\n"
+        "~~~python\nprint('sales')\n~~~\n",
+        encoding="utf-8",
+    )
+    checks = (ROOT / "scripts/verify-writer.js").read_text(encoding="utf-8")
+    output = run(article, "do:js:" + checks, "do:save", "dump")
+    require(output, "writer checks passed")
+    require(output, "MD saved true")
+    text = article.read_text(encoding="utf-8-sig")
+    require(text, "**GMV** 与 *斜体*，乘法 1 × 2 İ。")
+    require(text, "[GMV](https://example.invalid/sales)")
+    require(text, "print('GMV')")
+    reopened = run(article, "do:js:Array.from(document.querySelector('table').rows,r=>r.cells.length).join(',')")
+    require(reopened, "3,3,3")
+
     excel = folder / "save.xlsx"
     shutil.copyfile(ROOT / "fixtures/office/sales.xlsx", excel)
-    output = run(excel, "sheet:edit:2,1=48123", "sheet:select:1,1,14,3", "sheet:save")
+    output = run(
+        excel, "sheet:edit:2,1=48123", "sheet:select:1,1,14,3",
+        f"addtab:{article}", "where", "nexttab", "where",
+        "sheet:save", "sheet:edit:3,1=57", "sheet:save", "where",
+    )
     require(output, "已选 42 格")
-    require(output, "SHEET saved true")
-    output = run(excel, "sheet:cell:2,1", "sheet:col:5")
+    require(output, "file=writer.md unsaved=false sheet=false")
+    require(output, "file=save.xlsx unsaved=true sheet=false")
+    require(output, "file=save.xlsx unsaved=false sheet=false")
+    if output.count("SHEET saved true") != 2:
+        raise RuntimeError(output[-1200:])
+    output = run(
+        excel, "sheet:cell:2,1", "sheet:cell:3,1", "sheet:col:5",
+        "sheet:edit:3,1=441", f"addtab:{article}", "nexttab", "closetab", "where",
+    )
     require(output, "SHEET cell B3 = 48123")
+    require(output, "SHEET cell B4 = 57")
     require(output, "addr F1")
+    require(output, "file=save.xlsx unsaved=true sheet=true")
 
 
 if __name__ == "__main__":

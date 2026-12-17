@@ -24,24 +24,64 @@ public enum SpreadsheetReader {
         var bytes: Data
         var stringEncoding: String.Encoding = .utf8
         if enc.unitWidth > 1 {
-            bytes = Data(TextEncodingDetector.decode(data, as: enc).utf8)
+            guard let text = String(data: data.dropFirst(enc.bomLength), encoding: enc.encoding) else {
+                throw SpreadsheetError(message: "文件编码不完整，无法安全编辑")
+            }
+            bytes = Data(text.utf8)
         } else {
             bytes = enc.bomLength > 0 ? data.dropFirst(enc.bomLength) : data
             stringEncoding = enc.encoding
         }
         let head = TextSniffer.leadingText(data, max: 16 * 1024)
         let delim = delimiter ?? CSVSniffer.sniffDelimiter(head) ?? 44
-        var parser = CSVParser(delimiter: delim, encoding: stringEncoding)
-        var rows = parser.feed(bytes)
-        if let last = parser.finish() { rows.append(last) }
-        bytes = Data()
-        if rows.count > maxRows { rows = Array(rows.prefix(maxRows)) }
-        let cells = rows.map { $0.map(CellValue.infer) }
+        return try delimitedWorkbook(
+            bytes, name: url.deletingPathExtension().lastPathComponent, encoding: enc,
+            parser: CSVParser(delimiter: delim, encoding: stringEncoding), rowLimit: maxRows)
+    }
+
+    /// The editable grid must contain the entire document. An incomplete preview
+    /// may be shown by the streaming reader but must never be written back.
+    static func delimitedWorkbook(
+        _ bytes: Data, name: String, encoding: DetectedEncoding, parser input: CSVParser, rowLimit: Int
+    ) throws -> Workbook {
+        var parser = input
+        var sheet = Sheet(name: name, rows: [])
+        func append(_ fields: [String]) throws {
+            guard sheet.rows.count < rowLimit, fields.count <= FormulaRefs.maxCol + 1 else {
+                throw SpreadsheetError(message: "表格超过可编辑范围，已停止载入以免保存时丢失数据")
+            }
+            let row = sheet.rows.count
+            let values = fields.enumerated().map { column, field in
+                let value = CellValue.infer(field)
+                if case .number = value, value.editText != field {
+                    sheet.delimitedLiterals[Sheet.key(row, column)] = field
+                }
+                return value
+            }
+            // Unlike a styled spreadsheet, trailing empty fields in CSV are significant.
+            sheet.columnCount = max(sheet.columnCount, fields.count)
+            sheet.rows.append(values)
+        }
+        var offset = bytes.startIndex
+        while offset < bytes.endIndex {
+            try Task.checkCancellation()
+            let end = min(offset + 64 * 1024, bytes.endIndex)
+            for fields in parser.feed(bytes[offset..<end]) { try append(fields) }
+            offset = end
+        }
+        let tail = parser.finish()
+        if let tail { try append(tail) }
+        guard !parser.decodingFailed, !parser.hasUnclosedQuote else {
+            throw SpreadsheetError(message: "文件编码或引号不完整，无法安全编辑")
+        }
+        let delimiter = parser.delimiter
         var wb = Workbook(
-            sheets: [Sheet(name: url.deletingPathExtension().lastPathComponent, rows: cells)],
-            source: delim == 9 ? "TSV · \(enc.name)" : "CSV · \(enc.name)")
-        let crlf = data.prefix(64 * 1024).range(of: Data([0x0D, 0x0A])) != nil
-        wb.csv = CSVFormat(delimiter: delim, encoding: enc.encoding, bom: enc.bomLength > 0, crlf: crlf)
+            sheets: [sheet], source: delimiter == 9 ? "TSV · \(encoding.name)" : "CSV · \(encoding.name)")
+        var format = CSVFormat(
+            delimiter: delimiter, encoding: encoding.encoding, bom: encoding.bomLength > 0, crlf: false)
+        format.lineEnding = parser.firstLineEnding ?? "\n"
+        format.endsWithNewline = tail == nil
+        wb.csv = format
         return wb
     }
 
@@ -65,17 +105,27 @@ public enum SpreadsheetReader {
         let parts = rawParts.filter { !$0.key.hasPrefix("xl/media/") }.mapValues(XLSXNamespace.unprefixed)
         guard let wbData = parts["xl/workbook.xml"] else { throw SpreadsheetError(message: "不是有效的 xlsx 文件（缺少 workbook.xml）") }
 
-        let rels = parts["xl/_rels/workbook.xml.rels"].map { RelsParser.parse($0) } ?? [:]
-        let book = WorkbookParser.parsed(wbData)
+        let rels = try parts["xl/_rels/workbook.xml.rels"].map { try RelsParser.parse($0) } ?? [:]
+        let book = try WorkbookParser.parsed(wbData)
         let sheetsMeta = book.sheets
         let theme = parts["xl/theme/theme1.xml"].map { ThemeParser.parse($0) } ?? ThemeParser.officeDefault
-        let stylesParser = parts["xl/styles.xml"].map { StylesParser.parsed($0, theme: theme) } ?? StylesParser(theme: theme)
+        let stylesParser = try parts["xl/styles.xml"].map { try StylesParser.parsed($0, theme: theme) } ?? StylesParser(theme: theme)
         let styles = stylesParser.xfs.isEmpty ? [CellStyle()] : stylesParser.xfs
         // Rich-text runs name colours the same way cell styles do (theme / indexed / tint).
         let runColor: ([String: String]) -> RGBA? = { stylesParser.color($0) }
-        let sharedTable = parts["xl/sharedStrings.xml"].map { SharedStringsParser.parse($0, color: runColor) } ?? (items: [], rich: [:])
+        let sharedTable = try parts["xl/sharedStrings.xml"].map { try SharedStringsParser.parse($0, color: runColor) } ?? (items: [], rich: [:])
         let shared = sharedTable.items
         let dateStyles = Set(styles.indices.filter { styles[$0].numberFormat.map(StylesParser.isDateFormat) ?? false })
+
+        var omittedContent = false
+        func parseSheet(_ data: Data, name: String, part: String) throws -> Sheet {
+            let parser = SheetXMLParser(shared: shared, sharedRich: sharedTable.rich, dateStyles: dateStyles, color: runColor)
+            guard parser.run(data) else { throw SpreadsheetError(message: "工作表「\(name)」内容不完整，无法安全编辑") }
+            if parser.omittedContent { omittedContent = true }
+            var sheet = parser.makeSheet(name: name)
+            sheet.sourcePart = part
+            return sheet
+        }
 
         var sheets: [Sheet] = []
         var active = 0
@@ -84,7 +134,10 @@ public enum SpreadsheetReader {
             var target = rels[meta.rid] ?? "worksheets/sheet\(i + 1).xml"
             if target.hasPrefix("/") { target.removeFirst() } else { target = "xl/" + target }
             target = target.replacingOccurrences(of: "xl/./", with: "xl/")
-            guard let d = parts[target] else { continue }
+            guard let d = parts[target] else {
+                omittedContent = true
+                continue
+            }
             if target.hasPrefix("xl/chartsheets/") {
                 var sh = Sheet(name: meta.name, rows: [])
                 sh.isChartSheet = true
@@ -95,10 +148,7 @@ public enum SpreadsheetReader {
                 sheets.append(sh)
                 continue
             }
-            let p = SheetXMLParser(shared: shared, sharedRich: sharedTable.rich, dateStyles: dateStyles, color: runColor)
-            p.run(d)
-            var sh = p.makeSheet(name: meta.name)
-            sh.sourcePart = target
+            var sh = try parseSheet(d, name: meta.name, part: target)
             sh.drawings = OfficeDrawings.sheetDrawings(sheetXML: d, sheetPath: target, theme: DrawingTheme(colors: theme), parts: rawParts)
             OfficeDrawings.makeRoom(for: &sh)
             sh.isHidden = meta.hidden
@@ -109,15 +159,14 @@ public enum SpreadsheetReader {
             for (k, d) in parts.filter({ $0.key.hasPrefix("xl/worksheets/") && !$0.key.contains("/_rels/") }).sorted(by: {
                 $0.key.localizedStandardCompare($1.key) == .orderedAscending
             }) {
-                let p = SheetXMLParser(shared: shared, sharedRich: sharedTable.rich, dateStyles: dateStyles, color: runColor)
-                p.run(d)
-                var sh = p.makeSheet(name: (k as NSString).lastPathComponent.replacingOccurrences(of: ".xml", with: ""))
-                sh.sourcePart = k
+                let name = (k as NSString).lastPathComponent.replacingOccurrences(of: ".xml", with: "")
+                let sh = try parseSheet(d, name: name, part: k)
                 sheets.append(sh)
             }
         }
         guard !sheets.isEmpty else { throw SpreadsheetError(message: "工作簿中没有工作表") }
         var wb = Workbook(sheets: sheets, source: "Excel 工作簿")
+        wb.omittedContent = omittedContent
         wb.structureLocked = book.structureLocked
         wb.activeSheet = sheets.indices.contains(active) ? active : 0
         wb.styles = styles
@@ -135,10 +184,10 @@ public enum SpreadsheetReader {
         guard let parts = try? ArchiveReader.extractAll(url: url, matching: { $0 == "xl/workbook.xml" || $0 == "xl/_rels/workbook.xml.rels" }),
             let wbData = parts["xl/workbook.xml"]
         else { return nil }
-        let book = WorkbookParser.parsed(wbData)
+        guard let book = try? WorkbookParser.parsed(wbData) else { return nil }
         let sheets = book.sheets, active = book.activeTab
         guard sheets.indices.contains(active) else { return nil }
-        let rels = parts["xl/_rels/workbook.xml.rels"].map { RelsParser.parse($0) } ?? [:]
+        guard let rels = try? (parts["xl/_rels/workbook.xml.rels"].map { try RelsParser.parse($0) } ?? [:]) else { return nil }
         var target = rels[sheets[active].rid] ?? "worksheets/sheet\(active + 1).xml"
         if target.hasPrefix("/") { target.removeFirst() } else { target = "xl/" + target }
         guard let head = ArchiveReader.extractHead(url: url, matching: { $0 == target }, bytes: 16 << 10) else { return nil }

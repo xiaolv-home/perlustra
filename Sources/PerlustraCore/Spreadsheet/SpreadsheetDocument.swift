@@ -6,8 +6,18 @@ public struct CellChange: Sendable, Equatable {
     public var value: CellValue
     public var formula: String?
     public var richText: [RichRun]?
-    public init(sheet: Int, row: Int, col: Int, value: CellValue, formula: String?, richText: [RichRun]? = nil) {
-        self.sheet = sheet; self.row = row; self.col = col; self.value = value; self.formula = formula; self.richText = richText
+    public var delimitedLiteral: String?
+    public init(
+        sheet: Int, row: Int, col: Int, value: CellValue, formula: String?, richText: [RichRun]? = nil,
+        delimitedLiteral: String? = nil
+    ) {
+        self.sheet = sheet
+        self.row = row
+        self.col = col
+        self.value = value
+        self.formula = formula
+        self.richText = richText
+        self.delimitedLiteral = delimitedLiteral
     }
 }
 
@@ -67,6 +77,15 @@ public struct SpreadsheetDocument: Sendable {
         return (CellValue.infer(t), nil)
     }
 
+    public func inputChange(_ input: String, sheet si: Int, row: Int, col: Int) -> CellChange {
+        let (value, formula) = parseInput(input, sheet: si, row: row, col: col)
+        var change = CellChange(sheet: si, row: row, col: col, value: value, formula: formula)
+        if workbook.csv != nil, formula == nil, !input.isEmpty, value.editText != input {
+            change.delimitedLiteral = input
+        }
+        return change
+    }
+
     /// Writes cells, evaluates new formulas and refreshes dependent ones.
     /// Returns the changes that undo this one (apply them in that order).
     @discardableResult
@@ -80,14 +99,26 @@ public struct SpreadsheetDocument: Sendable {
             if workbook.sheets[ch.sheet].formulas[key] != nil && ch.formula == nil { formulaRemoved = true }
             undo.append(
                 CellChange(
-                    sheet: ch.sheet, row: ch.row, col: ch.col, value: workbook.sheets[ch.sheet].cell(ch.row, ch.col),
-                    formula: workbook.sheets[ch.sheet].formulas[key], richText: workbook.sheets[ch.sheet].richText[key]))
-            while workbook.sheets[ch.sheet].rows.count <= ch.row { workbook.sheets[ch.sheet].rows.append([]) }
-            while workbook.sheets[ch.sheet].rows[ch.row].count <= ch.col { workbook.sheets[ch.sheet].rows[ch.row].append(.empty) }
+                    sheet: ch.sheet, row: ch.row, col: ch.col,
+                    value: workbook.sheets[ch.sheet].cell(ch.row, ch.col),
+                    formula: workbook.sheets[ch.sheet].formulas[key],
+                    richText: workbook.sheets[ch.sheet].richText[key],
+                    delimitedLiteral: workbook.sheets[ch.sheet].delimitedLiterals[key]))
+            while workbook.sheets[ch.sheet].rows.count <= ch.row {
+                workbook.sheets[ch.sheet].rows.append([])
+            }
+            while workbook.sheets[ch.sheet].rows[ch.row].count <= ch.col {
+                workbook.sheets[ch.sheet].rows[ch.row].append(.empty)
+            }
             workbook.sheets[ch.sheet].rows[ch.row][ch.col] = ch.value
             workbook.sheets[ch.sheet].formulas[key] = ch.formula
             workbook.sheets[ch.sheet].richText[key] = ch.richText
-            if ch.col >= workbook.sheets[ch.sheet].columnCount { workbook.sheets[ch.sheet].columnCount = ch.col + 1 }
+            if workbook.csv != nil {
+                workbook.sheets[ch.sheet].delimitedLiterals[key] = ch.delimitedLiteral
+            }
+            if ch.col >= workbook.sheets[ch.sheet].columnCount {
+                workbook.sheets[ch.sheet].columnCount = ch.col + 1
+            }
             edited[ch.sheet, default: []].insert(key)
         }
         for (si, groups) in splitGroups {
@@ -281,10 +312,16 @@ public struct SpreadsheetDocument: Sendable {
     /// Returns false when a CSV had to fall back to UTF-8 because its encoding could not hold
     /// some characters. Runs on any thread.
     public func write(to dest: URL, base: URL?, sheet si: Int) throws -> Bool {
+        try workbook.requireCompleteContent()
         let ext = dest.pathExtension.lowercased()
-        if ["csv", "tsv", "txt", "tab"].contains(ext) {
-            let fmt = workbook.csv ?? CSVFormat(delimiter: ext == "tsv" ? 9 : 44, encoding: .utf8, bom: true, crlf: true)
-            return try CSVWriter.write(rows: workbook.sheets[si].rows, format: fmt, to: dest)
+        let excelExport = ["xlsx", "xlsm", "xltx"].contains(ext)
+        if ["csv", "tsv", "txt", "tab"].contains(ext) || (workbook.csv != nil && !excelExport) {
+            let fmt =
+                workbook.csv
+                ?? CSVFormat(delimiter: ext == "tsv" ? 9 : 44, encoding: .utf8, bom: true, crlf: true)
+            return try CSVWriter.write(
+                rows: workbook.sheets[si].rows, format: fmt, to: dest,
+                literals: workbook.sheets[si].delimitedLiterals)
         }
         if let base {
             try XLSXPatcher.saveEdits(

@@ -93,7 +93,12 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
         return s
     }
 
-    func run(_ d: Data) { let x = XMLParser(data: d); x.delegate = self; x.parse() }
+    private(set) var omittedContent = false
+
+    @discardableResult
+    func run(_ data: Data) -> Bool {
+        (try? XLSXPart.read(data, "worksheet", into: self)) != nil
+    }
 
     static func parseRef(_ s: String) -> (Int, Int)? {
         MergeRange.cellRef(s)
@@ -180,9 +185,13 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
         case "t": inIsT = false
         case "is": inIs = false
         case "c":
-            guard r >= 0, r < SpreadsheetReader.maxRows, c >= 0, c < 16384 else { return }
-            // A single cell a huge gap below the last row is dropped, not used to grow the sheet.
-            if r > rows.count + SpreadsheetReader.maxLayoutPadding { return }
+            // Keep sparse previews bounded. A skipped value makes the preview unsafe for edits.
+            guard r >= 0, r < SpreadsheetReader.maxRows, c >= 0, c <= FormulaRefs.maxCol,
+                r <= rows.count + SpreadsheetReader.maxLayoutPadding
+            else {
+                if !value.isEmpty || !formula.isEmpty || !fType.isEmpty { omittedContent = true }
+                return
+            }
             // Text in mixed formats: from the shared table, or written inline.
             if type == "s", let i = Int(value), let runs = sharedRich[i] {
                 richText[Sheet.key(r, c)] = runs
@@ -191,7 +200,13 @@ final class SheetXMLParser: NSObject, XMLParserDelegate {
             }
             let cell: CellValue
             switch type {
-            case "s": cell = Int(value).flatMap { shared.indices.contains($0) ? .text(shared[$0]) : nil } ?? .empty
+            case "s":
+                if let index = Int(value), shared.indices.contains(index) {
+                    cell = .text(shared[index])
+                } else {
+                    if !value.isEmpty { omittedContent = true }
+                    cell = .empty
+                }
             case "str", "inlineStr": cell = value.isEmpty ? .empty : .text(value)
             case "b": cell = .bool(value == "1")
             case "e": cell = .error(value)

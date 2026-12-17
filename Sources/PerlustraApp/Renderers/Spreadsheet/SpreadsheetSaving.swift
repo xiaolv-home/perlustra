@@ -1,6 +1,6 @@
 import AppKit
-import UniformTypeIdentifiers
 import PerlustraCore
+import UniformTypeIdentifiers
 
 extension SpreadsheetRenderer {
     var canSaveInPlace: Bool {
@@ -67,7 +67,8 @@ extension SpreadsheetRenderer {
         let source = base ?? file.url
         let inPlace = resolvedDest == file.url.resolvingSymlinksInPath().standardizedFileURL
         let checksSource = base != nil || inPlace
-        let formatExtension = dest.pathExtension
+        // A delimited file may have been identified by content, including with no extension.
+        let formatExtension = inPlace && workbook.csv != nil ? "csv" : dest.pathExtension
         host?.reportProgress(nil, label: "正在保存…")
         Task { [weak self] in
             guard let self else { return }

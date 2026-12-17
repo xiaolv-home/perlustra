@@ -79,6 +79,18 @@ struct MarkdownFileStore: Sendable {
         }
     }
 
+    /// Use one encoding for picked, pasted and dropped pictures, including draft copies.
+    static func pictureMarkdown(named name: String, label: String) -> String? {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/%()[]#?")
+        guard let file = name.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        let alt = label.components(separatedBy: .newlines).joined(separator: " ")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "[", with: "\\[")
+            .replacingOccurrences(of: "]", with: "\\]")
+        return "![\(alt)](assets/\(file))"
+    }
+
     static func writePicture(_ data: Data, named name: String, under folder: URL) throws {
         guard name == (name as NSString).lastPathComponent, !name.contains("\0") else { throw SaveError("图片名称无效") }
         let destination = try asset("assets/" + name, under: folder)
