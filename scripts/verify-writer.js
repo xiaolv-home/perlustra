@@ -17,7 +17,7 @@
     check(writer.value().includes("[GMV](https://example.invalid/sales)"), "link target");
 
     // WebKit can send compositionend before the Return that accepts the candidate.
-    // Input events target the editing host. The code node is replaced on compositionend.
+    // Input events target the editing host. An empty composition must keep the same code node.
     const code = document.querySelector(".vditor-ir__marker--pre code");
     const host = code.closest("[contenteditable=true]");
     host.focus();
@@ -25,9 +25,10 @@
     const send = event => host.dispatchEvent(event);
     const options = { bubbles: true, cancelable: true };
     const paragraph = () => new InputEvent("beforeinput", { ...options, inputType: "insertParagraph" });
-    const enter = type => new KeyboardEvent(type, { ...options, key: "Enter", code: "Enter" });
+    const enter = type => new KeyboardEvent(type, { ...options, key: "Enter", code: "Enter", keyCode: type === "keydown" ? 229 : 13 });
     send(new CompositionEvent("compositionstart", options));
     send(new CompositionEvent("compositionend", options));
+    check(code.isConnected, "cancel replaced code");
     check(send(enter("keydown")), "candidate confirmation");
     check(!send(paragraph()), "stray line break");
     send(enter("keyup"));

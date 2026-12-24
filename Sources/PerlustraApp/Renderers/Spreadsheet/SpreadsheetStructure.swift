@@ -14,8 +14,17 @@ extension SpreadsheetRenderer {
     func snapshot() -> Snapshot { Snapshot(doc: doc, queries: queries, sheetIndex: sheetIndex) }
 
     func registerUndo(restoring s: Snapshot, name: String) {
-        history.registerUndo(withTarget: self) { r in r.restore(s, name: name) }
+        registerHistoryAction(name: name) { r in r.restore(s, name: name) }
+    }
+
+    /// An independent operation gets its own undo record, regardless of
+    /// the run-loop timing. Explicit compound operations may group records.
+    func registerHistoryAction(name: String, _ handler: @escaping (SpreadsheetRenderer) -> Void) {
+        let separate = history.groupingLevel == 0 && !history.isUndoing && !history.isRedoing
+        if separate { history.beginUndoGrouping() }
+        history.registerUndo(withTarget: self, handler: handler)
         history.setActionName(name)
+        if separate { history.endUndoGrouping() }
     }
 
     /// Puts a snapshot back and registers the opposite step (undo ⇄ redo).

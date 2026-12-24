@@ -27,6 +27,7 @@ enum RecentThumbnails {
 struct RecentCard: View {
     let file: RecentFile
     @ObservedObject var model: ViewerModel
+    let scale: CGFloat
     @State private var hover = false
     @State private var thumbnail: NSImage?
 
@@ -34,15 +35,15 @@ struct RecentCard: View {
         Button {
             model.open(file.url)
         } label: {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 8 * scale) {
                 frame
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 3 * scale) {
                     Text(file.name)
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12 * scale, weight: .medium))
                         .foregroundStyle(hover ? Theme.ember : .primary)
                         .lineLimit(1).truncationMode(.middle)
                     Text(detail)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 10.5 * scale))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1).truncationMode(.tail)
                 }
@@ -61,22 +62,22 @@ struct RecentCard: View {
     }
 
     private var frame: some View {
-        RoundedRectangle(cornerRadius: 3, style: .continuous)
+        RoundedRectangle(cornerRadius: 3 * scale, style: .continuous)
             .fill(Color.primary.opacity(hover ? 0.085 : 0.05))
             .aspectRatio(4.0 / 3.0, contentMode: .fit)
             .overlay {
                 picture
-                    .padding(10)
-                    .offset(y: hover ? -2 : 0)
+                    .padding(10 * scale)
+                    .offset(y: hover ? -2 * scale : 0)
             }
             .overlay(alignment: .topTrailing) {
                 if !file.typeToken.isEmpty && thumbnail != nil {
                     Text(file.typeToken)
-                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 8.5 * scale, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 4).padding(.vertical, 1.5)
+                        .padding(.horizontal, 4 * scale).padding(.vertical, 1.5 * scale)
                         .background(RoundedRectangle(cornerRadius: 2).fill(Color.black.opacity(0.62)))
-                        .padding(5)
+                        .padding(5 * scale)
                 }
             }
             .overlay {
@@ -98,9 +99,9 @@ struct RecentCard: View {
                 .shadow(color: .black.opacity(0.32), radius: 4, y: 2)
         } else {
             VStack(spacing: 5) {
-                Image(nsImage: FileIcons.icon(for: file.url)).resizable().frame(width: 40, height: 40)
+                Image(nsImage: FileIcons.icon(for: file.url)).resizable().frame(width: 40 * scale, height: 40 * scale)
                 if !file.typeToken.isEmpty {
-                    Text(file.typeToken).font(.system(size: 9, weight: .semibold, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(file.typeToken).font(.system(size: 9 * scale, weight: .semibold, design: .monospaced)).foregroundStyle(.secondary)
                 }
             }
         }
@@ -124,25 +125,26 @@ struct RecentCard: View {
 /// Narrows the contact sheet as you type. Esc empties it.
 struct RecentSearchField: View {
     @Binding var query: String
+    let scale: CGFloat
 
     var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: "magnifyingglass").font(.system(size: 10)).foregroundStyle(.secondary)
+        HStack(spacing: 5 * scale) {
+            Image(systemName: "magnifyingglass").font(.system(size: 10 * scale)).foregroundStyle(.secondary)
             TextField("筛选", text: $query)
                 .textFieldStyle(.plain)
-                .font(.system(size: 11.5))
+                .font(.system(size: 11.5 * scale))
                 .onExitCommand { query = "" }
             if !query.isEmpty {
                 Button {
                     query = ""
                 } label: {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 10)).foregroundStyle(.secondary)
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 10 * scale)).foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 8)
-        .frame(width: 150, height: 22)
+        .padding(.horizontal, 8 * scale)
+        .frame(width: 150 * scale, height: 22 * scale)
         .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.primary.opacity(0.055)))
     }
 }

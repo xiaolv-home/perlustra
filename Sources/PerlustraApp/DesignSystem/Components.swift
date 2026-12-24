@@ -78,9 +78,10 @@ struct ColorBar: View {
 /// Small-caps style section label.
 struct SectionLabel: View {
     let text: String
+    var scale: CGFloat = 1
     var body: some View {
         Text(text)
-            .font(.system(size: 10, weight: .semibold))
+            .font(.system(size: 10 * scale, weight: .semibold))
             .tracking(2.2)
             .foregroundStyle(.secondary)
     }

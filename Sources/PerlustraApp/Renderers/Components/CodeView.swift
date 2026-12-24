@@ -77,6 +77,7 @@ final class LineNumberRuler: NSRulerView {
 final class CodeView: NSView {
     let scrollView = NSScrollView()
     let textView: NSTextView
+    let editHistory = UndoManager()
     private var ruler: LineNumberRuler!
     private var indexTask: Task<Void, Never>?
     private var textGeneration = 0
@@ -190,6 +191,9 @@ final class CodeView: NSView {
         guard !Task.isCancelled, generation == textGeneration else { return }
         lineCount = starts.count
         let storage = NSTextStorage(string: text, attributes: attrs)
+        // Source text may have been changed in the visual editor. Undo
+        // operations registered for the old storage cannot be replayed on it.
+        editHistory.removeAllActions()
         textView.layoutManager?.replaceTextStorage(storage)
         ruler.lineStarts = starts
         textView.scrollToBeginningOfDocument(nil)
@@ -421,5 +425,6 @@ final class CodeView: NSView {
 }
 
 extension CodeView: NSTextViewDelegate {
+    func undoManager(for view: NSTextView) -> UndoManager? { editHistory }
     func textDidChange(_ notification: Notification) { textEdited() }
 }

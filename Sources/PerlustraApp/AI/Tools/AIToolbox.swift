@@ -12,11 +12,14 @@ struct AIApproval: Identifiable, Equatable, Codable {
 @MainActor
 final class AIToolbox {
     weak var document: AIDocument?
+    private weak var originalRenderer: Renderer?
+    let currentFile: URL?
+    private let browsingFolder: URL?
     weak var workspace: AIWorkspace?
     let skills: [Skill]
     let allowCommands: Bool
     /// The model can look at pictures (view_image is offered).
-    let vision: Bool
+    var vision: Bool
     let approve: (AIApproval) async -> Bool
     /// Extracted text of files read this run, for paging through long ones.
     private var textCache: [URL: String] = [:]
@@ -29,15 +32,20 @@ final class AIToolbox {
     ) {
         self.vision = vision
         self.document = document
+        originalRenderer = document?.renderer
+        currentFile = document?.file?.url
+        browsingFolder = workspace?.aiBrowsingFolder
         self.workspace = workspace
         self.skills = skills
         self.allowCommands = allowCommands
         self.approve = approve
     }
 
-    var documentTools: AIDocumentTools? { document?.renderer as? AIDocumentTools }
-    var currentFile: URL? { document?.file?.url }
-    var base: URL { AIFiles.baseFolder(near: currentFile, browsing: workspace?.aiBrowsingFolder) }
+    var documentTools: AIDocumentTools? {
+        guard let renderer = originalRenderer, document?.renderer === renderer, document?.file?.url == currentFile else { return nil }
+        return renderer as? AIDocumentTools
+    }
+    var base: URL { AIFiles.baseFolder(near: currentFile, browsing: browsingFolder) }
 
     var specs: [AIToolSpec] {
         var out: [AIToolSpec] = [
@@ -117,6 +125,7 @@ final class AIToolbox {
     }
 
     func run(_ call: AIToolCall, _ args: AIJSON) async -> AIToolOutput {
+        guard !Task.isCancelled else { return .error("用户已停止") }
         switch call.name {
         case "read_file": return await readFile(args)
         case "list_folder": return listFolder(args["path"]?.string)
@@ -254,6 +263,10 @@ final class AIToolbox {
                 return .error("用户没有同意覆盖。请换一个新文件名再写。")
             }
         }
+        guard !Task.isCancelled else { return .error("用户已停止") }
+        if url == currentFile, originalRenderer?.hasUnsavedChanges == true {
+            return .error("这个文件有未保存的修改，请换一个文件名")
+        }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try DocumentWriter.write(markdown: content, to: url)
@@ -283,7 +296,7 @@ final class AIToolbox {
             }
             return (name: s["name"]?.string ?? "Sheet\(i + 1)", rows: rows)
         }
-        switch AIFiles.writeTable(parsed, to: path, near: currentFile, browsing: workspace?.aiBrowsingFolder) {
+        switch AIFiles.writeTable(parsed, to: path, near: currentFile, browsing: browsingFolder) {
         case .success(let url):
             return AIToolOutput(
                 "已生成 \(url.path)（\(parsed.map { "\($0.name) \($0.rows.count) 行" }.joined(separator: "，"))）",
@@ -308,7 +321,8 @@ final class AIToolbox {
         if let why = AIFiles.readable(url) { return .error(why) }
         let ext = url.pathExtension.lowercased()
         guard ext == "pdf" || AIVision.imageExtensions.contains(ext) else { return .error("view_image 只能看图片或 PDF 页面") }
-        let page = max(1, args["page"]?.int ?? 1)
+        let page = args["page"]?.int ?? 1
+        guard page >= 1 else { return .error("页码必须从 1 开始") }
         do {
             let (img, size) = try await Task.detached(priority: .userInitiated) { try AIVision.load(url, page: page) }.value
             let what = ext == "pdf" ? "\(url.lastPathComponent) 第 \(page) 页" : url.lastPathComponent
@@ -350,9 +364,15 @@ final class AIToolbox {
             let again = AIApproval(title: "再确认一次：运行这条命令？", detail: "本次对话载入过技能。技能内容未经 Perlustra 审核，命令会以你的账户权限执行。\n\(cmd)")
             guard await approve(again) else { return .error("用户没有再次确认，命令没有运行") }
         }
-        return await Task.detached(priority: .userInitiated) {
+        guard !Task.isCancelled else { return .error("用户已停止") }
+        let worker = Task.detached(priority: .userInitiated) {
             Self.shell(cmd, cwd: cwd, isCancelled: { Task.isCancelled })
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     nonisolated static func shell(

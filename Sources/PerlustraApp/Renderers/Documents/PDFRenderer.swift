@@ -265,7 +265,7 @@ final class PDFRenderer: NSObject, Renderer, ObservableObject, PDFViewDelegate, 
     }
 
     @objc func hideSearch() {
-        document?.cancelFindString()
+        invalidateSearch()
         searchBar.isHidden = true
         searchBarHeight.constant = 0
         matches = []
@@ -280,7 +280,7 @@ final class PDFRenderer: NSObject, Renderer, ObservableObject, PDFViewDelegate, 
         guard let doc = document else { return }
         if !matches.isEmpty, q == lastQuery { nextMatch(); return }
         lastQuery = q
-        doc.cancelFindString()
+        invalidateSearch()
         matches = []
         matchIndex = -1
         pdfView.highlightedSelections = nil
@@ -288,11 +288,15 @@ final class PDFRenderer: NSObject, Renderer, ObservableObject, PDFViewDelegate, 
         searchStatus = "搜索中…"
         // findString(withOptions:) is synchronous but fast; run off-main to keep the UI fluid.
         let docRef = doc
-        Task { [weak self] in
+        let generation = searchGeneration
+        let previous = searchTask
+        searchTask = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, self.searchGeneration == generation else { return }
             let found = await Task.detached(priority: .userInitiated) { () -> [PDFSelection] in
                 docRef.findString(q, withOptions: [.caseInsensitive, .diacriticInsensitive])
             }.value
-            guard let self, self.lastQuery == q else { return }
+            guard !Task.isCancelled, self.searchGeneration == generation else { return }
             for s in found { s.color = Theme.emberNS.withAlphaComponent(0.45) }
             self.matches = found
             self.pdfView.highlightedSelections = found
@@ -301,6 +305,14 @@ final class PDFRenderer: NSObject, Renderer, ObservableObject, PDFViewDelegate, 
         }
     }
     private var lastQuery = ""
+    private var searchTask: Task<Void, Never>?
+    private var searchGeneration = 0
+
+    private func invalidateSearch() {
+        searchGeneration += 1
+        searchTask?.cancel()
+        document?.cancelFindString()
+    }
 
     @objc func nextMatch() { stepMatch(1) }
     @objc func prevMatch() { stepMatch(-1) }
@@ -335,7 +347,7 @@ final class PDFRenderer: NSObject, Renderer, ObservableObject, PDFViewDelegate, 
     // MARK: Renderer
 
     func cleanup() {
-        document?.cancelFindString()
+        invalidateSearch()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers = []
         // PDFKit's thumbnail view keeps internal timers that hold it alive; detach it fully.

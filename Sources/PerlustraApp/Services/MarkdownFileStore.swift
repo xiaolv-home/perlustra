@@ -1,12 +1,35 @@
+import CryptoKit
 import Darwin
 import Foundation
 import PerlustraCore
 
 /// Immutable snapshot for a background save. The editor can keep receiving changes.
 struct MarkdownFileStore: Sendable {
+    struct Version: Sendable {
+        let file: DocumentFileVersion
+        private let digest: SHA256.Digest?
+
+        fileprivate init(file: DocumentFileVersion, bytes: Data?) {
+            self.file = file
+            digest = bytes.map { SHA256.hash(data: $0) }
+        }
+
+        /// Save As has no baseline bytes for an existing destination. Require an exact version.
+        static func destination(at url: URL) throws -> Self? {
+            try DocumentFileVersion.read(at: url.resolvingSymlinksInPath()).map { Self(file: $0, bytes: nil) }
+        }
+
+        /// Tags and sync metadata can change ctime without changing a single byte.
+        /// Compare raw bytes, including the BOM and original line endings, only on a timestamp mismatch.
+        fileprivate func matchesContents(at url: URL, current: DocumentFileVersion) throws -> Bool {
+            guard let digest, file.hasSameIdentityAndSize(as: current) else { return false }
+            return try SHA256.hash(data: Data(contentsOf: url)) == digest && DocumentFileVersion.read(at: url) == current
+        }
+    }
+
     struct Saved: Sendable {
         let text: String
-        let version: DocumentFileVersion
+        let version: Version
         let keptEncoding: Bool
     }
 
@@ -15,21 +38,28 @@ struct MarkdownFileStore: Sendable {
     let edited: String
     let format: TextFileFormat
 
-    static func read(_ url: URL) throws -> (String, TextFileFormat, DocumentFileVersion) {
+    static func read(_ url: URL) throws -> (String, TextFileFormat, Version) {
         let before = DocumentFileVersion(at: url)
-        let (text, format) = try TextFileFormat.read(url)
+        let data = try Data(contentsOf: url)
         guard let before, before == DocumentFileVersion(at: url) else {
             throw SaveError("读取期间文件发生了变化，请重新打开")
         }
-        return (text, format, before)
+        let (text, format) = TextFileFormat.decode(data)
+        return (text, format, Version(file: before, bytes: data))
     }
 
-    func save(to destination: URL, expected: DocumentFileVersion?, assetsFrom draft: URL? = nil) throws -> Saved {
+    func save(to destination: URL, expected: Version?, assetsFrom draft: URL? = nil) throws -> Saved {
         let resolved = destination.resolvingSymlinksInPath().standardizedFileURL
+        var verified = expected?.file
         func validate() throws {
-            guard destination.resolvingSymlinksInPath().standardizedFileURL == resolved,
-                try DocumentFileVersion.read(at: resolved) == expected
-            else { throw SaveError("文件已在其他地方修改或移动。请另存为副本，避免覆盖") }
+            let conflict = SaveError("文件已在其他地方修改或移动。请另存为副本，避免覆盖")
+            guard destination.resolvingSymlinksInPath().standardizedFileURL == resolved else { throw conflict }
+            let current = try DocumentFileVersion.read(at: resolved)
+            if current == verified { return }
+            guard let expected, let current, try expected.matchesContents(at: resolved, current: current),
+                destination.resolvingSymlinksInPath().standardizedFileURL == resolved
+            else { throw conflict }
+            verified = current
         }
         try validate()
         let text = LineMerge.merge(original: original, base: baseline, edited: edited)
@@ -50,7 +80,7 @@ struct MarkdownFileStore: Sendable {
             try encoded.data.write(to: resolved, options: .atomic)
         }
         guard let version = DocumentFileVersion(at: resolved) else { throw SaveError("未能确认文件已保存，请核对磁盘文件") }
-        return Saved(text: text, version: version, keptEncoding: encoded.keptEncoding)
+        return Saved(text: text, version: Version(file: version, bytes: encoded.data), keptEncoding: encoded.keptEncoding)
     }
 
     /// A draft can only bring its own regular pictures. Do not follow links out of either assets directory.

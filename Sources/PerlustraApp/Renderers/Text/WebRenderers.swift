@@ -64,6 +64,8 @@ class WebDocumentRenderer: NSObject, ObservableObject {
     /// The source view has its text. It fills in a moment after appearing, and until then the empty
     /// view must not be taken for the document, which would look like an unsaved edit.
     var sourceIsFilled = true
+    private var sourceLoadTask: Task<Void, Never>?
+    private var sourceLoadGeneration = 0
 
     /// Text as it is now (the source editor's, if it is showing).
     var currentSource: String { sourceIsFilled ? code?.textView.string ?? sourceText : sourceText }
@@ -92,18 +94,34 @@ class WebDocumentRenderer: NSObject, ObservableObject {
         }
         let t = sourceText, l = sourceLanguage
         sourceIsFilled = false
-        Task { [weak self] in
-            await c.setText(t, language: l, highlight: t.utf8.count <= AppSettings.shared.highlightLimitBytes)
-            self?.sourceIsFilled = true
-            self?.host?.rendererDidUpdate()
+        c.textView.isEditable = false
+        sourceLoadTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await self.loadSource(t, language: l, into: c)
         }
         return c
     }
 
     /// Replaces the source view's text (after it changed elsewhere).
     func reloadSource(_ text: String) async {
-        guard let c = code, c.textView.string != text else { return }
-        await c.setText(text, language: sourceLanguage, highlight: text.utf8.count <= AppSettings.shared.highlightLimitBytes)
+        guard let c = code, !sourceIsFilled || c.textView.string != text else { return }
+        sourceLoadTask?.cancel()
+        sourceLoadTask = nil
+        await loadSource(text, language: sourceLanguage, into: c)
+    }
+
+    private func loadSource(_ text: String, language: String?, into c: CodeView) async {
+        sourceLoadGeneration += 1
+        let generation = sourceLoadGeneration
+        sourceIsFilled = false
+        // A user keystroke in an empty source view would cancel CodeView's
+        // initial load and could replace the entire document with that key.
+        c.textView.isEditable = false
+        await c.setText(text, language: language, highlight: text.utf8.count <= AppSettings.shared.highlightLimitBytes)
+        guard !Task.isCancelled, generation == sourceLoadGeneration else { return }
+        sourceIsFilled = true
+        c.textView.isEditable = editableSource
+        host?.rendererDidUpdate()
     }
 
     private func pin(_ v: NSView) {
@@ -155,6 +173,8 @@ class WebDocumentRenderer: NSObject, ObservableObject {
 
     func cleanupWeb() {
         NotificationCenter.default.removeObserver(self)
+        sourceLoadTask?.cancel()
+        sourceLoadTask = nil
         code?.cancel()
         for wv in [web] + panes.values.map({ $0 as? PerlustraWebView }) {
             wv?.stopLoading()

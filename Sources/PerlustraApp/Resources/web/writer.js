@@ -17,6 +17,8 @@
   let pendingChange = false;
   let revision = 0;
   function scheduleChange() {
+    cancelReadingRestore();
+    refreshMarks();
     if (!pendingChange) {
       pendingChange = true;
       post({ type: "pending", revision: ++revision });
@@ -69,6 +71,8 @@
   }
 
   function create(markdown, m, outline) {
+    cancelReadingRestore();
+    pendingEdit = false;
     isComposing = false;
     clearCompositionKey();
     if (editor) editor.destroy();
@@ -100,14 +104,22 @@
       },
       upload: { accept: "image/*", handler: upload },
       link: { isOpen: false, click: (el) => post({ type: "link", href: el.getAttribute("href") || el.textContent }) },
-      input: () => { scheduleChange(); refreshMarks(); },
+      input: () => {
+        pendingEdit = false;
+        scheduleChange();
+      },
       after: () => {
         tableTools.reset();
-        refreshMarks();
         applyTheme();
         caretToStart();
+        // Vditor defers the first undo snapshot for 800 ms. A quick first
+        // composition can cancel it and make the committed word the baseline.
+        if (mode === "ir" && !vd().undo.ir.undoStack.length) {
+          clearTimeout(vd().ir.processTimeoutId);
+          vd().undo.addToUndoStack(vd());
+        }
         refreshMarks();
-        watchCode();
+        codeTools.reset();
         post({ type: "ready", mode });
       }
     });
@@ -133,11 +145,32 @@
   const vd = () => editor && editor.vditor;
   const area = () => vd() && vd()[mode] && vd()[mode].element;
 
+  const CODE_SOURCE = '[data-type="code-block"] > pre.vditor-ir__marker--pre > code';
+
+  // Vditor normally records a change after an idle delay, inserting a
+  // temporary marker at the *current* selection. Finish a pending edit
+  // before a click can move its marker to a different line or block.
+  let pendingEdit = false;
+  document.addEventListener("input", event => {
+    if (event.target !== area() || mode !== "ir") return;
+    pendingEdit = true;
+  }, true);
+  function finishPendingEdit() {
+    if (!pendingEdit || isComposing || mode !== "ir" || !area()) return;
+    pendingEdit = false;
+    clearTimeout(vd().ir.processTimeoutId);
+    recordUndo();
+  }
+  window.addEventListener("pointerdown", finishPendingEdit, true);
+  const cancelReadingRestore = window.installWriterViewport(area, CODE_SOURCE);
+
   function recordUndo() {
     const state = vd(), history = state.undo;
     // Vditor records the caret as a wbr. A move between cells is not an edit.
-    const previous = history[state.currentMode].lastText.replaceAll("<wbr>", "");
-    const current = history.addCaret(state, true).replaceAll("<wbr>", "");
+    const content = html => html.replaceAll("<wbr>", "")
+      .replaceAll('class="vditor-ir__node vditor-ir__node--expand"', 'class="vditor-ir__node"');
+    const previous = content(history[state.currentMode].lastText);
+    const current = content(history.addCaret(state, true));
     if (current !== previous) history.addToUndoStack(state);
   }
 
@@ -145,7 +178,7 @@
     area: () => mode === "ir" ? area() : null,
     parseMarkdown: (markdown) => vd().lute.Md2VditorIRDOM(markdown),
     recordUndo,
-    didEdit: () => { scheduleChange(); refreshMarks(); },
+    didEdit: scheduleChange,
     copyTable: (table) => copyWriterTable(table)
   });
 
@@ -193,6 +226,25 @@
     editor.updateValue(before + sel + after);
   }
 
+  // Undo and redo replace the editing surface, including the horizontal scroller.
+  function historyCommand(name) {
+    finishPendingEdit();
+    const left = caretElement()?.closest(CODE_SOURCE)?.scrollLeft;
+    click(name);
+    const code = caretElement()?.closest(CODE_SOURCE);
+    const selection = window.getSelection();
+    if (!code || !selection.isCollapsed || code.scrollWidth <= code.clientWidth) return;
+    if (left) code.scrollLeft = left;
+    const rect = caretRect(selection.getRangeAt(0));
+    if (rect) revealColumn(code, rect);
+  }
+
+  function revealColumn(code, rect) {
+    const box = code.getBoundingClientRect();
+    if (rect.left < box.left) code.scrollLeft += rect.left - box.left - 16;
+    if (rect.right > box.right) code.scrollLeft += rect.right - box.right + 16;
+  }
+
   const commands = {
     h1: () => heading(1), h2: () => heading(2), h3: () => heading(3), h4: () => heading(4), h5: () => heading(5), h6: () => heading(6),
     paragraph,
@@ -204,7 +256,7 @@
     quote: () => click("quote"), orderedList: () => click("ordered-list"), bulletList: () => click("list"),
     taskList: () => click("check"), table: () => tableTools.openInsert(), rule: () => click("line"),
     indent: () => click("indent"), outdent: () => click("outdent"),
-    outline: () => click("outline"), undo: () => click("undo"), redo: () => click("redo"),
+    outline: () => click("outline"), undo: () => historyCommand("undo"), redo: () => historyCommand("redo"),
     selectLine: () => selectBy("lineboundary"), selectWord: () => selectBy("word"),
     clearFormat, moveUp: () => moveBlock(-1), moveDown: () => moveBlock(1), addTableRow: tableTools.addRow
   };
@@ -246,7 +298,6 @@
     block.parentElement.insertBefore(other, direction < 0 ? block.nextSibling : block);
     vd().undo.addToUndoStack(vd());
     scheduleChange();
-    refreshMarks();
   }
 
   // MARK: Reading the page as it changes: focus, typewriter, outline, underlines, selection count
@@ -271,13 +322,74 @@
     if (modeStyle.textContent !== rule) modeStyle.textContent = rule;
   }
 
+  // WebKit positions the end of a text node containing a newline on
+  // the preceding line. Undo recording can also insert empty text nodes.
+  // Find the next nonempty node at the same logical line start.
+  function codeLineStart(range) {
+    const node = range.startContainer, offset = range.startOffset;
+    if (!range.collapsed || node.nodeType !== Node.TEXT_NODE ||
+        !node.parentElement?.matches(CODE_SOURCE) || node.parentElement.childElementCount ||
+        node.parentElement.classList.contains("language-mermaid")) return null;
+    let previous = node, before = offset;
+    while (before === 0 && previous.previousSibling?.nodeType === Node.TEXT_NODE) {
+      previous = previous.previousSibling;
+      before = previous.length;
+    }
+    if (!before || previous.data[before - 1] !== "\n") return null;
+    let next = node, after = offset;
+    while (after === next.length && next.nextSibling?.nodeType === Node.TEXT_NODE) {
+      next = next.nextSibling;
+      after = 0;
+    }
+    if (after < next.length) return [next, after];
+    // The last newline is a sentinel, not an extra editable line.
+    return [previous, before - 1];
+  }
+
+  // Native input and IME need the real selection on that line, too.
+  // Only collapsed selections in plain code are eligible. Avoid rewriting
+  // selections during composition, drag selection or ordinary caret motion.
+  let attemptedCaret = null;
+  document.addEventListener("selectionchange", () => {
+    const sel = window.getSelection();
+    if (mode !== "ir" || isComposing || !sel.isCollapsed || !sel.rangeCount || !area()?.contains(sel.focusNode)) {
+      attemptedCaret = null;
+      return;
+    }
+    const range = sel.getRangeAt(0), point = codeLineStart(range);
+    if (!point || (point[0] === range.startContainer && point[1] === range.startOffset)) {
+      attemptedCaret = null;
+      return;
+    }
+    if (attemptedCaret?.node === range.startContainer && attemptedCaret.offset === range.startOffset &&
+        attemptedCaret.target === point[0] && attemptedCaret.targetOffset === point[1]) return;
+    attemptedCaret = { node: range.startContainer, offset: range.startOffset, target: point[0], targetOffset: point[1] };
+    sel.collapse(...point);
+  });
+
+  function caretRect(range) {
+    const point = codeLineStart(range);
+    if (point) {
+      const [node, offset] = point;
+      if (offset < node.length) {
+        const line = range.cloneRange();
+        line.setStart(node, offset);
+        line.setEnd(node, offset + (node.data.codePointAt(offset) > 0xFFFF ? 2 : 1));
+        const rect = line.getClientRects()[0];
+        if (rect) return new DOMRect(rect.left, rect.top, 0, rect.height);
+      }
+    }
+    return range.getClientRects()[0];
+  }
+
   function centreCaret() {
     const sel = window.getSelection(), root = area();
     if (!modes.typewriter || !root || !sel.rangeCount || !root.contains(sel.anchorNode)) return;
     const r = sel.getRangeAt(0).cloneRange();
     r.collapse(false);
-    const rect = r.getClientRects()[0] || (caretElement() && caretElement().getBoundingClientRect());
+    const rect = caretRect(r) || (caretElement() && caretElement().getBoundingClientRect());
     if (!rect) return;
+    cancelReadingRestore();
     const box = root.getBoundingClientRect();
     root.scrollTop += rect.top - (box.top + box.height * 0.42);
   }
@@ -366,13 +478,17 @@
     return true;
   }
 
-  let marksFrame = 0, marksTimer = 0;
-  function refreshMarks() {
+  let marksFrame = 0, marksTimer = 0, contentChanged = false;
+  function refreshMarks(changed = true) {
+    contentChanged ||= changed;
     const refresh = () => {
       refreshModes();
       refreshOutline();
-      refreshUnderlines();
-      refreshBlanks();
+      if (contentChanged) {
+        contentChanged = false;
+        refreshUnderlines();
+        refreshBlanks();
+      }
     };
     cancelAnimationFrame(marksFrame);
     clearTimeout(marksTimer);
@@ -384,8 +500,10 @@
   let selectedChars = 0, selectionTimer = null;
   document.addEventListener("selectionchange", () => {
     if (!editor) return;
-    refreshMarks();
+    // Moving the caret doesn't change template blanks or HTML underlines.
+    if (modes.focus) refreshMarks(false);
     clearTimeout(selectionTimer);
+    if (!selectedChars && window.getSelection().isCollapsed) return;
     selectionTimer = setTimeout(() => {
       const root = area(), sel = window.getSelection();
       const inside = root && sel.rangeCount && root.contains(sel.anchorNode);
@@ -429,110 +547,30 @@
   }, true);
   document.addEventListener("input", centreCaret, true);
 
-  // MARK: Code blocks: coloured while typing
+  // MARK: Code blocks
 
-  // highlight.js's token names, grouped into the colours the theme has.
-  const CODE_GROUPS = {
-    keyword: "keyword", "selector-tag": "keyword", tag: "keyword", name: "keyword", section: "keyword", operator: "keyword",
-    string: "string", regexp: "string", addition: "string", "attr-value": "string",
-    number: "number", literal: "number", symbol: "number", variable: "number",
-    comment: "comment", quote: "comment",
-    title: "title", "selector-id": "title", "selector-class": "title",
-    type: "type", built_in: "type",
-    meta: "meta", attr: "meta", attribute: "meta", property: "meta", deletion: "meta"
+  const writing = {
+    source: CODE_SOURCE,
+    ir: () => mode === "ir" ? vd()?.ir : null,
+    composing: () => isComposing
   };
-  // What a block with no language is tried as. A short list guesses better than all of them.
-  const AUTO_LANGUAGES = ["sql", "python", "bash", "shell", "json", "javascript", "typescript", "java", "go", "rust", "cpp", "c", "yaml", "xml", "css", "ini", "diff"];
-  const tokenCache = new Map();
+  const codeTools = window.installWriterCode(writing);
+  window.installWriterInput(writing);
+  window.installWriterCaret({ ...writing, caretRect });
 
-  function tokensOf(text, language) {
-    const key = language + "\0" + text;
-    if (tokenCache.has(key)) return tokenCache.get(key);
-    let html = null;
-    try {
-      if (language && hljs.getLanguage(language)) {
-        html = hljs.highlight(text, { language, ignoreIllegals: true }).value;
-      } else if (!language && text.length < 20000) {
-        const guess = hljs.highlightAuto(text, AUTO_LANGUAGES.filter((l) => hljs.getLanguage(l)));
-        if (guess.relevance >= 3) html = guess.value;
-      }
-    } catch (error) { html = null; }
-    const tokens = [];
-    if (html) {
-      const holder = document.createElement("template");
-      holder.innerHTML = html;
-      let at = 0;
-      const walker = document.createTreeWalker(holder.content, NodeFilter.SHOW_TEXT);
-      while (walker.nextNode()) {
-        const node = walker.currentNode;
-        let group = null;
-        for (let el = node.parentElement; el && !group; el = el.parentElement) {
-          const name = Array.from(el.classList).find((c) => c.startsWith("hljs-"));
-          group = name ? CODE_GROUPS[name.slice(5)] : null;
-        }
-        if (group) tokens.push({ start: at, end: at + node.data.length, group });
-        at += node.data.length;
-      }
+  const handleFenceKey = window.installWriterFence({
+    ...writing,
+    prepareUndo: event => vd().undo.recordFirstPosition(vd(), event),
+    reveal(code, range) {
+      const rect = caretRect(range);
+      if (!rect) return;
+      revealColumn(code, rect);
+      if (modes.typewriter) return;
+      const root = area(), view = root.getBoundingClientRect();
+      if (rect.bottom > view.bottom - 8) root.scrollTop += Math.ceil(rect.bottom - view.bottom + 8);
+      else if (rect.top < view.top) root.scrollTop -= Math.ceil(view.top - rect.top);
     }
-    if (tokenCache.size > 400) tokenCache.clear();
-    tokenCache.set(key, tokens);
-    return tokens;
-  }
-
-  /// Colours by ranges over the text rather than spans in it, so typing is never disturbed and
-  /// nothing can end up in the file.
-  function refreshCode() {
-    const root = area();
-    if (!highlights || !root || !window.hljs) return;
-    const groups = {};
-    for (const code of root.querySelectorAll('[data-type="code-block"] > pre.vditor-ir__marker--pre > code')) {
-      const language = (/language-([\w+#-]+)/.exec(code.className) || [])[1] || "";
-      if (language === "mermaid") continue;
-      const nodes = [];
-      const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
-      while (walker.nextNode()) nodes.push(walker.currentNode);
-      const text = nodes.map((n) => n.data).join("");
-      let index = 0, passed = 0;
-      for (const token of tokensOf(text, language.toLowerCase())) {
-        while (index < nodes.length && passed + nodes[index].data.length <= token.start) { passed += nodes[index].data.length; index += 1; }
-        if (index >= nodes.length) break;
-        let endIndex = index, endPassed = passed;
-        while (endIndex < nodes.length - 1 && endPassed + nodes[endIndex].data.length < token.end) { endPassed += nodes[endIndex].data.length; endIndex += 1; }
-        const r = document.createRange();
-        r.setStart(nodes[index], token.start - passed);
-        r.setEnd(nodes[endIndex], Math.min(token.end - endPassed, nodes[endIndex].data.length));
-        (groups[token.group] = groups[token.group] || []).push(r);
-      }
-    }
-    for (const group of new Set(Object.values(CODE_GROUPS))) {
-      highlights.set("perlustra-code-" + group, new Highlight(...(groups[group] || [])));
-    }
-  }
-
-  let codeTimer = null;
-  const codeObserver = new MutationObserver(() => {
-    clearTimeout(codeTimer);
-    codeTimer = setTimeout(refreshCode, 40);
   });
-  function watchCode() {
-    codeObserver.disconnect();
-    if (area()) codeObserver.observe(area(), { childList: true, subtree: true, characterData: true });
-    refreshCode();
-  }
-
-  /// Enter in a code block keeps the line's indent, and goes one further after an opening mark.
-  /// The editor still makes the new line itself, which is what keeps its own bookkeeping right.
-  function indentAfterEnter() {
-    const el = caretElement();
-    const code = el && el.closest("pre.vditor-ir__marker--pre > code");
-    if (!code || !code.closest('[data-type="code-block"]')) return;
-    const before = window.getSelection().getRangeAt(0).cloneRange();
-    before.setStart(code, 0);
-    const text = before.toString();
-    const line = text.slice(text.lastIndexOf("\n") + 1);
-    const indent = /^[ \t]*/.exec(line)[0] + (/[:{([]\s*$/.test(line) ? "    " : "");
-    if (indent) setTimeout(() => { document.execCommand("insertText", false, indent); scheduleChange(); });
-  }
 
   /// ⌘↩ in a code block: a new paragraph below it, since the block's last line has nowhere else to go.
   function leaveCodeBlock() {
@@ -571,6 +609,21 @@
     }
   }
 
+  // Native editing and undo markers can split one visible string into
+  // several adjacent text nodes. Search the entire run without crossing
+  // Markdown elements such as links, inline formatting or table cells.
+  function* searchableRuns() {
+    let nodes = [];
+    for (const node of searchableText()) {
+      if (nodes.length && nodes.at(-1).nextSibling !== node) {
+        yield nodes;
+        nodes = [];
+      }
+      nodes.push(node);
+    }
+    if (nodes.length) yield nodes;
+  }
+
   function literalPattern(query) {
     // Match the original string. Lowercasing can shift UTF-16 offsets (e.g. İ).
     return new RegExp(query.replace(/[.*+?^\${}()|[\]\\]/g, "\\$&"), "giu");
@@ -580,11 +633,20 @@
     const found = [];
     if (!query) return found;
     const pattern = literalPattern(query);
-    for (const node of searchableText()) {
-      for (const hit of node.data.matchAll(pattern)) {
+    for (const nodes of searchableRuns()) {
+      const text = nodes.map(node => node.data).join("");
+      let index = 0, start = 0;
+      for (const hit of text.matchAll(pattern)) {
+        while (index < nodes.length - 1 && start + nodes[index].length <= hit.index) {
+          start += nodes[index++].length;
+        }
         const r = document.createRange();
-        r.setStart(node, hit.index);
-        r.setEnd(node, hit.index + hit[0].length);
+        r.setStart(nodes[index], hit.index - start);
+        const end = hit.index + hit[0].length;
+        while (index < nodes.length - 1 && start + nodes[index].length < end) {
+          start += nodes[index++].length;
+        }
+        r.setEnd(nodes[index], end - start);
         found.push(r);
       }
     }
@@ -606,13 +668,17 @@
     const r = search.ranges[search.index], root = area();
     paintSearch();
     if (!r) return;
+    cancelReadingRestore();
     if (select) {
       const sel = window.getSelection();
       sel.removeAllRanges();
       sel.addRange(r);
     }
     requestAnimationFrame(() => {
+      if (r !== search.ranges[search.index] || root !== area() || !root.contains(r.startContainer)) return;
       const rect = r.getClientRects()[0] || r.startContainer.parentElement.getBoundingClientRect();
+      const code = r.startContainer.parentElement.closest(CODE_SOURCE);
+      if (code) revealColumn(code, rect);
       const box = root.getBoundingClientRect();
       if (rect.top < box.top + 40 || rect.bottom > box.bottom - 40) root.scrollTop += rect.top - box.top - box.height / 3;
     });
@@ -642,6 +708,8 @@
   }
 
   function replaceCurrent(query, replacement) {
+    finishPendingEdit();
+    if (query !== search.query) search.index = -1;
     search.query = query;
     search.ranges = matches(query);
     if (!search.ranges.length) { search.index = -1; paintSearch(); return [0, 0]; }
@@ -651,6 +719,7 @@
     sel.addRange(search.ranges[at]);
     area().focus({ preventScroll: true });
     document.execCommand("insertText", false, replacement);
+    finishPendingEdit();
     scheduleChange();
     search.ranges = matches(query);
     const count = search.ranges.length;
@@ -664,18 +733,22 @@
   function replaceAll(query, replacement) {
     if (!query || !editor) return 0;
     const pattern = literalPattern(query);
-    // Saving the caret for undo can split a text node. Do it before taking any
-    // references for the batch, then join the two sides of the caret again.
+    finishPendingEdit();
+    // Saving the caret for undo may split nodes. Search runs after the
+    // snapshot and only join the nodes that are actually replaced.
     recordUndo();
-    area().normalize();
     let count = 0;
     const edits = [];
-    for (const node of searchableText()) {
-      const text = node.data.replace(pattern, () => { count += 1; return replacement; });
-      if (text !== node.data) edits.push([node, text]);
+    for (const nodes of searchableRuns()) {
+      const original = nodes.map(node => node.data).join("");
+      const text = original.replace(pattern, () => { count += 1; return replacement; });
+      if (text !== original) edits.push([nodes, text]);
     }
     if (edits.length) {
-      for (const [node, text] of edits) node.data = text;
+      for (const [nodes, text] of edits) {
+        nodes[0].data = text;
+        for (const node of nodes.slice(1)) node.remove();
+      }
       // Refresh code previews and record the batch in Vditor as a single edit.
       editor.setValue(markdownValue(), false);
       // Vditor defers its own history update. Immediate Cmd-Z must undo this batch.
@@ -705,12 +778,11 @@
     return !!el && !sel.isCollapsed && !sel.toString().includes("\n") && !el.closest('[data-type="code-block"], code');
   }
 
-  let isComposing = false, compositionEndTimer = null, confirmingWithReturn = false;
+  let isComposing = false, compositionEnded = false, confirmingWithReturn = false;
   const inEditor = (e) => e.target instanceof Node && area()?.contains(e.target);
 
   function clearCompositionKey() {
-    clearTimeout(compositionEndTimer);
-    compositionEndTimer = null;
+    compositionEnded = false;
     confirmingWithReturn = false;
   }
 
@@ -722,9 +794,10 @@
   window.addEventListener("compositionend", (e) => {
     if (!inEditor(e)) return;
     isComposing = false;
-    // WebKit can end composition just before dispatching the confirming Return.
-    clearTimeout(compositionEndTimer);
-    compositionEndTimer = setTimeout(() => { compositionEndTimer = null; }, 0);
+    // WebKit dispatches the IME's keydown (keyCode 229) after committing
+    // marked text. A normal Return, including the first key after switching
+    // input sources, has its own keydown and must still insert a newline.
+    compositionEnded = true;
   }, true);
   window.addEventListener("keyup", clearCompositionKey, true);
   window.addEventListener("pointerdown", clearCompositionKey, true);
@@ -746,7 +819,14 @@
     if (e.perlustraSynthetic || !editor || !inEditor(e)) return;
     const cmd = e.metaKey, alt = e.altKey, shift = e.shiftKey, ctrl = e.ctrlKey, code = e.code;
     const isReturn = e.key === "Enter" || code === "Enter" || code === "NumpadEnter";
-    const imeKey = isComposing || e.isComposing || e.keyCode === 229 || (isReturn && compositionEndTimer !== null);
+    const imeKey = e.isComposing || (e.keyCode === 229 && (!isReturn || isComposing || compositionEnded));
+    if (!imeKey && isComposing) {
+      // Switching input sources can interrupt composition without an end event.
+      // A regular key is no longer part of that composition.
+      isComposing = false;
+      const state = vd()?.[mode];
+      if (state) state.composingLock = false;
+    }
     clearCompositionKey();
     if (imeKey) {
       // Vditor inserts newlines itself in code blocks and lists, so keep the IME's
@@ -785,18 +865,18 @@
       e.stopImmediatePropagation();
       return;
     }
+    if (handleFenceKey(e)) return;
     if (code === "Tab" && !cmd && !ctrl && !alt && (tableTools.stepCell(shift) || stepToBlank(shift))) {
       e.preventDefault();
       e.stopImmediatePropagation();
       return;
     }
-    if (isReturn && !cmd && !ctrl && !alt && !shift) {
-      if (tableTools.convertTypedHeader()) {
+    if (isReturn && !cmd && !ctrl && !alt) {
+      if (!shift && tableTools.convertTypedHeader()) {
         e.preventDefault();
         e.stopImmediatePropagation();
         return;
       }
-      indentAfterEnter();
     }
     // Typing a mark over selected text puts it around the text (Typora's auto-pairing).
     const pair = PAIRS[e.key];
@@ -871,7 +951,7 @@
     load(markdown, m, outline) { create(markdown, m || "ir", outline); return true; },
     value: markdownValue,
     snapshot,
-    setValue(markdown) { if (editor) { editor.setValue(markdown, false); scheduleChange(); refreshMarks(); } return true; },
+    setValue(markdown) { if (editor) { editor.setValue(markdown, false); scheduleChange(); } return true; },
     setMode(m, outline) { const v = this.value(); create(v, m, outline); return true; },
     command(name) { if (commands[name]) { commands[name](); scheduleChange(); return true; } return false; },
     focus() { if (editor) editor.focus(); return true; },

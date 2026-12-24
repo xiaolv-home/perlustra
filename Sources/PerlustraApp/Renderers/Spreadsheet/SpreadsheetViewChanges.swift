@@ -27,13 +27,13 @@ extension SpreadsheetRenderer {
     }
 
     private func rememberView(_ saved: SheetQuery, sheet: Int, name: String) {
-        history.registerUndo(withTarget: self) { r in r.restoreView(saved, sheet: sheet, name: name) }
-        history.setActionName(name)
+        registerHistoryAction(name: name) { r in r.restoreView(saved, sheet: sheet, name: name) }
     }
 
     /// Puts an earlier view back and registers the opposite step (undo ⇄ redo).
     private func restoreView(_ saved: SheetQuery, sheet: Int, name: String) {
         guard queries.indices.contains(sheet) else { return }
+        endEditing(commit: false)
         let undoing = history.isUndoing
         rememberView(queries[sheet], sheet: sheet, name: name)
         queries[sheet] = saved

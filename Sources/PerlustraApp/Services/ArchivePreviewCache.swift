@@ -15,6 +15,7 @@ final class ArchivePreviewCache: @unchecked Sendable {
     private let lock = NSLock()
     private var sessionRoot: URL?
     private var containerByFile: [String: URL] = [:]
+    private var owners: [String: Int] = [:]
     private var sourceByFile: [String: PreviewSource] = [:]
 
     private init() {
@@ -70,9 +71,35 @@ final class ArchivePreviewCache: @unchecked Sendable {
         return sourceByFile[key]
     }
 
-    func release(_ url: URL) {
+    func retain(_ url: URL) {
         let key = url.standardizedFileURL.path
         lock.lock()
+        defer { lock.unlock() }
+        if containerByFile[key] != nil { owners[key, default: 0] += 1 }
+    }
+
+    func discardUnclaimed(_ url: URL) {
+        removeOwner(url, unclaimedOnly: true)
+    }
+
+    func release(_ url: URL) {
+        removeOwner(url, unclaimedOnly: false)
+    }
+
+    private func removeOwner(_ url: URL, unclaimedOnly: Bool) {
+        let key = url.standardizedFileURL.path
+        lock.lock()
+        let count = owners[key, default: 0]
+        if unclaimedOnly && count > 0 {
+            lock.unlock()
+            return
+        }
+        if count > 1 {
+            owners[key] = count - 1
+            lock.unlock()
+            return
+        }
+        owners.removeValue(forKey: key)
         let container = containerByFile.removeValue(forKey: key)
         sourceByFile.removeValue(forKey: key)
         lock.unlock()
@@ -87,6 +114,7 @@ final class ArchivePreviewCache: @unchecked Sendable {
         sessionRoot = nil
         containerByFile.removeAll()
         sourceByFile.removeAll()
+        owners.removeAll()
         lock.unlock()
         if let root {
             try? FileManager.default.removeItem(at: root)
@@ -95,16 +123,13 @@ final class ArchivePreviewCache: @unchecked Sendable {
 
     private func ensureSessionRoot() throws -> URL {
         lock.lock()
-        if let existing = sessionRoot {
-            lock.unlock()
-            return existing
-        }
+        defer { lock.unlock() }
+        if let existing = sessionRoot { return existing }
         let pid = ProcessInfo.processInfo.processIdentifier
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(Self.sessionPrefix)\(pid)", isDirectory: true)
-        sessionRoot = root
-        lock.unlock()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        sessionRoot = root
         return root
     }
 

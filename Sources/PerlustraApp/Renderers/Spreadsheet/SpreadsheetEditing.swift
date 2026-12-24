@@ -8,9 +8,12 @@ extension SpreadsheetRenderer {
 
     func gridBeginEdit(_ p: GridPoint, typed: String?) {
         guard gridEditable, p != active || canEditActiveCell else { return }
-        let p = mergeArea(row: p.row, col: p.col)?.topLeft ?? p
-        guard visible.indices.contains(p.row), layout.position(of: p.col) != nil else { return }
+        let target = mergeArea(row: p.row, col: p.col)?.topLeft ?? p
+        guard visible.indices.contains(target.row), layout.position(of: target.col) != nil else { return }
+        let sheetRow = visible[target.row]
         endEditing(commit: true)
+        guard let row = viewRow(ofSheetRow: sheetRow) else { return }
+        let p = GridPoint(row: row, col: target.col)
         gridSelect([GridRect(p, p)], active: p, anchor: p)
         grid.scrollTo(row: p.row, col: p.col)
         grid.layoutSubtreeIfNeeded()

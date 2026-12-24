@@ -41,13 +41,66 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
     var window: NSWindow? { windowController?.window }
     /// True for the tab that is showing (only it may set the window's title).
     var isCurrent: Bool { windowController?.model === self }
+    var isCurrentDocument: Bool { isCurrent }
 
+    private var activeHost: RendererHost?
+    private(set) var requestedURL: URL?
+    private let rendererChain: (FileContext) -> [Renderer.Type]
+    private let recordsRecentFiles: Bool
     private var loadTask: Task<Void, Never>?
     private var chain: [Renderer.Type] = []
     private var chainPosition = 0
     private var loadGeneration = 0
     /// Last successful load per renderer, for diagnostics (`--probe`).
     var onLoadFinished: ((String, [String]) -> Void)?
+
+    init(recordsRecentFiles: Bool = true, rendererChain: @escaping (FileContext) -> [Renderer.Type] = RendererRegistry.chain(for:)) {
+        self.recordsRecentFiles = recordsRecentFiles
+        self.rendererChain = rendererChain
+    }
+
+    /// Only the active renderer may update this document or navigate away from it.
+    private final class RendererHost: RenderHost {
+        weak var model: ViewerModel?
+        weak var renderer: Renderer?
+
+        init(model: ViewerModel, renderer: Renderer) {
+            self.model = model
+            self.renderer = renderer
+        }
+
+        private var active: ViewerModel? {
+            guard let model, let renderer, model.renderer === renderer, model.activeHost === self else { return nil }
+            return model
+        }
+
+        var window: NSWindow? { active?.window }
+        var isCurrentDocument: Bool { active?.isCurrent == true }
+        var notice: Notice? {
+            get { active?.notice }
+            set { active?.notice = newValue }
+        }
+
+        func reportProgress(_ fraction: Double?, label: String?) { active?.reportProgress(fraction, label: label) }
+        func requestFallback(from renderer: Renderer, reason: String) { active?.requestFallback(from: renderer, reason: reason) }
+        func showNotice(_ text: String, style: NoticeStyle, action: NoticeAction?) {
+            let guarded = action.map { action in
+                NoticeAction(
+                    title: action.title,
+                    handler: { [weak self] in
+                        guard self?.active != nil else { return }
+                        action.handler()
+                    })
+            }
+            active?.showNotice(text, style: style, action: guarded)
+        }
+        func rendererDidUpdate() { active?.rendererDidUpdate() }
+        func open(_ url: URL) { active?.open(url) }
+        func openInNewTab(_ url: URL) {
+            guard let active else { ArchivePreviewCache.shared.discardUnclaimed(url); return }
+            active.openInNewTab(url)
+        }
+    }
 
     // MARK: Opening
 
@@ -82,23 +135,31 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
 
     private func openNow(_ url: URL) {
         let url = url.standardizedFileURL
-        let previousURL = file?.url
+        let previousURL = requestedURL
+        if previousURL != url {
+            ArchivePreviewCache.shared.retain(url)
+            requestedURL = url
+        }
+        siblings = []
+        siblingIndex = nil
         loadGeneration += 1
         let gen = loadGeneration
         loadTask?.cancel()
         // Keep the current file on screen until the new one is ready (no blank flash).
+        activeHost = nil
         if let r = renderer {
-            retireOutgoing()
             r.willBeReplaced()
-            outgoing = (r, installedView)
+            if let installedView {
+                retireOutgoing()
+                if let previousURL { ArchivePreviewCache.shared.retain(previousURL) }
+                outgoing = (r, installedView, previousURL)
+            }
+            // An in-flight makeView owns its cleanup until it returns.
             renderer = nil
             installedView = nil
         }
-        if let previousURL, previousURL != url, ArchivePreviewCache.shared.isPreviewFile(previousURL) {
-            let stillOpen = windowController?.allDocuments.contains { $0 !== self && $0.file?.url == previousURL } ?? false
-            if !stillOpen {
-                ArchivePreviewCache.shared.release(previousURL)
-            }
+        if let previousURL, previousURL != url {
+            ArchivePreviewCache.shared.release(previousURL)
         }
         notice = nil
         failures = []
@@ -110,7 +171,7 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
         let isArchivePreview = ArchivePreviewCache.shared.isPreviewFile(url)
         if !isArchivePreview {
             browser?.reveal(url)
-            if !AppEnvironment.isScripted {
+            if recordsRecentFiles && !AppEnvironment.isScripted {
                 NSDocumentController.shared.noteNewRecentDocumentURL(url)
                 RecentFiles.add(url)
             }
@@ -120,7 +181,7 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
             let ctx = await Task.detached(priority: .userInitiated) { FileContext(url: url) }.value
             guard let self, gen == self.loadGeneration, !Task.isCancelled else { return }
             self.file = ctx
-            self.chain = RendererRegistry.chain(for: ctx)
+            self.chain = self.rendererChain(ctx)
             self.chainPosition = 0
             self.refreshSiblings(for: url)
             await self.runChain(gen: gen)
@@ -134,20 +195,40 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
             let type = chain[chainPosition]
             let r = type.init()
             renderer = r
+            let host = RendererHost(model: self, renderer: r)
+            activeHost = host
             engine = type.engineName
             loading = LoadingState(label: "正在载入…", fraction: loading?.fraction)
+            ArchivePreviewCache.shared.retain(file.url)
+            defer { ArchivePreviewCache.shared.release(file.url) }
             do {
                 debugLog("try \(type.engineName)")
-                let view = try await r.makeView(for: file, host: self)
+                let view = try await r.makeView(for: file, host: host)
                 debugLog("made \(type.engineName)")
-                guard gen == loadGeneration, !Task.isCancelled else { retire(r, view: view); return }
+                guard gen == loadGeneration, !Task.isCancelled, renderer === r else {
+                    if renderer === r {
+                        activeHost = nil
+                        renderer = nil
+                    }
+                    retire(r, view: view)
+                    return
+                }
                 install(view, renderer: r)
                 return
             } catch {
+                let current = gen == loadGeneration && !Task.isCancelled && renderer === r
+                if renderer === r {
+                    activeHost = nil
+                    renderer = nil
+                }
                 r.cleanup()
-                if renderer === r { renderer = nil }
-                guard gen == loadGeneration else { return }
-                if case RenderError.cancelled = error { return }
+                guard current else { return }
+                if case RenderError.cancelled = error {
+                    loading = nil
+                    retireOutgoing()
+                    stage?.showFailure(file: file, reasons: ["已取消载入"])
+                    return
+                }
                 let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 failures.append("\(type.engineName)：\(msg)")
                 Log.write("\(type.engineName) failed on \(file.name): \(msg)")
@@ -171,13 +252,15 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
 
     /// The view the current renderer installed (taken apart when the renderer goes away).
     private var installedView: NSView?
+    var isReady: Bool { renderer != nil && installedView != nil }
     /// The previous file's renderer, still on screen until the next one is ready.
-    private var outgoing: (renderer: Renderer, view: NSView?)?
+    private var outgoing: (renderer: Renderer, view: NSView, url: URL?)?
 
     private func retireOutgoing() {
         guard let o = outgoing else { return }
         outgoing = nil
         retire(o.renderer, view: o.view)
+        if let url = o.url { ArchivePreviewCache.shared.release(url) }
     }
 
     /// Ends a renderer: its own cleanup, then its view tree is taken apart. Renderers own views
@@ -196,7 +279,22 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
         loading = nil
         installedView = view
         var reason: NSString?
-        let ok = LPTry({ self.stage?.install(view, presentation: r.presentation, replaced: { [weak self] in self?.retireOutgoing() }) }, &reason)
+        let previous = outgoing.map { ObjectIdentifier($0.renderer) }
+        let ok = LPTry(
+            {
+                if let stage = self.stage {
+                    stage.install(
+                        view, presentation: r.presentation,
+                        replaced: { [weak self] in
+                            guard let self, let previous,
+                                self.outgoing.map({ ObjectIdentifier($0.renderer) }) == previous
+                            else { return }
+                            self.retireOutgoing()
+                        })
+                } else {
+                    self.retireOutgoing()
+                }
+            }, &reason)
         if !ok {
             // AppKit raised while laying out the renderer: treat it as a renderer failure.
             requestFallback(from: r, reason: "界面异常：\(reason ?? "未知")")
@@ -234,7 +332,11 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
 
     private func teardownRenderer() {
         retireOutgoing()
-        if let r = renderer { retire(r, view: installedView) }
+        activeHost = nil
+        if let r = renderer {
+            r.willBeReplaced()
+            if let installedView { retire(r, view: installedView) }
+        }
         renderer = nil
         stage?.clear()
         controls = nil
@@ -244,19 +346,24 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
         engine = ""
     }
 
-    func close() {
-        let closingURL = file?.url
-        siblings = []
-        siblingIndex = nil
+    /// Invalidate callbacks as soon as a tab is removed, even if its view is dismantled later.
+    func beginClosing() {
         loadGeneration += 1
         loadTask?.cancel()
+        activeHost = nil
+    }
+
+    func close() {
+        beginClosing()
+        let closingURL = requestedURL
+        requestedURL = nil
+        siblings = []
+        siblingIndex = nil
         teardownRenderer()
         file = nil
         loading = nil
         notice = nil
-        if let closingURL, ArchivePreviewCache.shared.isPreviewFile(closingURL) {
-            ArchivePreviewCache.shared.release(closingURL)
-        }
+        if let closingURL { ArchivePreviewCache.shared.release(closingURL) }
     }
 
     func cancelLoading() {
@@ -265,8 +372,17 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
         loadTask?.cancel()
         teardownRenderer()
         loading = nil
-        if let f = file {
+        if let f = file, f.url == requestedURL {
             stage?.showFailure(file: f, reasons: ["已取消载入"])
+        } else {
+            if let requestedURL { ArchivePreviewCache.shared.release(requestedURL) }
+            requestedURL = nil
+            file = nil
+            if isCurrent {
+                window?.title = "Perlustra"
+                window?.representedURL = nil
+            }
+            stage?.showEmpty()
         }
     }
 
@@ -279,8 +395,12 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
     func requestFallback(from r: Renderer, reason: String) {
         guard r === renderer else { return }
         failures.append("\(type(of: r).engineName)：\(reason)")
-        retire(r, view: installedView)
+        loadTask?.cancel()
+        activeHost = nil
+        r.willBeReplaced()
+        if let installedView { retire(r, view: installedView) }
         renderer = nil
+        retireOutgoing()
         stage?.clear()
         chainPosition += 1
         let gen = loadGeneration
@@ -347,8 +467,7 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
     }
 
     func navigate(_ delta: Int) {
-        guard !siblings.isEmpty else { return }
-        let cur = siblingIndex ?? -1
+        guard let cur = siblingIndex, !siblings.isEmpty else { return }
         let next = cur + delta
         guard next >= 0, next < siblings.count else { NSSound.beep(); return }
         open(siblings[next])
@@ -359,6 +478,11 @@ final class ViewerModel: ObservableObject, RenderHost, Identifiable {
 
     // MARK: Commands
 
-    func perform(_ c: ViewerCommand) { renderer?.perform(c) }
-    func supports(_ c: ViewerCommand) -> Bool { renderer?.supports(c) ?? false }
+    func perform(_ c: ViewerCommand) {
+        guard installedView != nil else { return }
+        renderer?.perform(c)
+    }
+    func supports(_ c: ViewerCommand) -> Bool {
+        installedView != nil && renderer?.supports(c) == true
+    }
 }

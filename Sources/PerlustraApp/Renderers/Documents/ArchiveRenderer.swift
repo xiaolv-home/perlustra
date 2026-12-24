@@ -308,15 +308,20 @@ final class ArchiveRenderer: Renderer {
         host.reportProgress(nil, label: "正在读取目录…")
         let l: ArchiveListing
         do {
+            let worker = Task.detached(priority: .userInitiated) { [weak self] in
+                try ArchiveReader.list(
+                    url: url,
+                    progress: { n in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.listing == nil else { return }
+                            host.reportProgress(nil, label: "正在读取目录… \(n) 项")
+                        }
+                    }, isCancelled: { Task.isCancelled })
+            }
             l = try await withTaskCancellationHandler {
-                try await Task.detached(priority: .userInitiated) {
-                    try ArchiveReader.list(
-                        url: url,
-                        progress: { n in
-                            Task { @MainActor in host.reportProgress(nil, label: "正在读取目录… \(n) 项") }
-                        }, isCancelled: { Task.isCancelled })
-                }.value
+                try await worker.value
             } onCancel: {
+                worker.cancel()
             }
         } catch ArchiveError.cancelled {
             throw RenderError.cancelled
@@ -474,7 +479,7 @@ final class ArchiveRenderer: Renderer {
                 self?.headerModel?.busyLabel = nil
             }
             do {
-                let result = try await Task.detached(priority: .userInitiated) {
+                let worker = Task.detached(priority: .userInitiated) {
                     try ArchiveExtractor.extract(
                         archiveURL: archiveURL,
                         to: folder,
@@ -486,8 +491,13 @@ final class ArchiveRenderer: Renderer {
                         },
                         isCancelled: { Task.isCancelled }
                     )
-                }.value
-                guard let self else { return }
+                }
+                let result = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard let self, !Task.isCancelled else { return }
                 var summary = "已解压 \(Fmt.number(result.extractedFiles)) 个文件（\(Fmt.bytes(result.totalBytes))）"
                 if result.skippedEncrypted > 0 {
                     summary += "，跳过 \(result.skippedEncrypted) 个加密项"
@@ -531,14 +541,23 @@ final class ArchiveRenderer: Renderer {
                 self?.headerModel?.busyLabel = nil
             }
             do {
-                let previewURL = try await Task.detached(priority: .userInitiated) {
+                let worker = Task.detached(priority: .userInitiated) {
                     try ArchivePreviewCache.shared.extractForPreview(
                         archiveURL: archiveURL,
                         entryPath: entryPath,
                         isCancelled: { Task.isCancelled }
                     )
-                }.value
-                self?.host?.openInNewTab(previewURL)
+                }
+                let previewURL = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard !Task.isCancelled, let host = self?.host else {
+                    ArchivePreviewCache.shared.discardUnclaimed(previewURL)
+                    return
+                }
+                host.openInNewTab(previewURL)
             } catch ArchiveOperationError.cancelled {
                 // User cancelled; no banner needed.
             } catch {

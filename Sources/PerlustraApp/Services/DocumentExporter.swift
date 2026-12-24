@@ -85,7 +85,7 @@ enum DocumentExporter {
                         error errMsg number errNum
                     end try
                     close theDoc saving no
-                    \(quitAfter ? "quit saving no" : "")
+                    \(quitAfter ? "if (count of documents) is 0 then quit saving no" : "")
                 end tell
             end timeout
             """
@@ -96,19 +96,27 @@ enum DocumentExporter {
         if let c = cached(url, format: format) { return c }
         guard appURL(kind) != nil else { throw ExportError.appMissing(kind.appName) }
         let out = cacheURL(for: url, format: format)
-        let tmp = out.deletingPathExtension().appendingPathExtension("partial.\(format.rawValue)")
-        try? FileManager.default.removeItem(at: tmp)
+        let work = cacheDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let copy = work.appendingPathComponent(url.lastPathComponent)
+        let tmp = work.appendingPathComponent("result.\(format.rawValue)")
         let bundleID = kind.bundleID
         // Only quit the app afterwards if we were the ones who started it.
         let wasRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
-        let src = script(kind: kind, src: url.path, out: tmp.path, quitAfter: !wasRunning, format: format)
-        return try await Task.detached(priority: .userInitiated) {
+        let src = script(kind: kind, src: copy.path, out: tmp.path, quitAfter: !wasRunning, format: format)
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: work) }
+            // iWork's script closes its document after export; work on a separate copy so
+            // an original already open (possibly with unsaved edits) is never closed.
+            try FileManager.default.copyItem(at: url, to: copy)
+            try Task.checkCancellation()
             // Launch hidden (with the document) so no window flashes on screen.
             let pre = Process()
             pre.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             // Hand the document over at launch: a cold-started iWork app otherwise shows its own
             // modal "Open" panel, which blocks every scripted command until someone dismisses it.
-            pre.arguments = ["-g", "-j", "-b", bundleID, url.path]
+            pre.arguments = ["-g", "-j", "-b", bundleID, copy.path]
             try? pre.run()
             pre.waitUntilExit()
             // Wait for the app to be up, then ask for Automation permission from *our* process.
@@ -116,12 +124,14 @@ enum DocumentExporter {
             for _ in 0..<100 where NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty {
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
+            try Task.checkCancellation()
             let status = DocumentExporter.automationPermission(bundleID)
             Log.write("automation permission for \(bundleID): \(status)")
             if status == OSStatus(errAEEventNotPermitted) || status == OSStatus(errAEEventWouldRequireUserConsent) {
                 throw ExportError.notAuthorized
             }
 
+            try Task.checkCancellation()
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             p.arguments = ["-e", src]
@@ -130,6 +140,10 @@ enum DocumentExporter {
             errPipe.fileHandleForReading.readabilityHandler = { h in errBuf.append(h.availableData) }
             p.standardError = errPipe
             p.standardOutput = FileHandle.nullDevice
+            defer {
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                if p.isRunning { p.terminate(); p.waitUntilExit() }
+            }
             try p.run()
             let deadline = Date().addingTimeInterval(timeout)
             while p.isRunning {
@@ -149,11 +163,17 @@ enum DocumentExporter {
                 if err.contains("-1743") || err.contains("Not authorized") || err.contains("不允许") { throw ExportError.notAuthorized }
                 throw ExportError.failed("导出失败：" + err.trimmingCharacters(in: .whitespacesAndNewlines).suffix(160))
             }
+            try Task.checkCancellation()
             guard FileManager.default.fileExists(atPath: tmp.path) else { throw ExportError.failed("未生成导出文件") }
-            try? FileManager.default.removeItem(at: out)
-            try FileManager.default.moveItem(at: tmp, to: out)
+            // Each run produces a private partial file. Publish the final cache entry atomically.
+            if rename(tmp.path, out.path) != 0 { throw ExportError.failed("无法保存导出缓存") }
             return out
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     /// Asks TCC whether we may send Apple Events to `bundleID`, prompting the user if needed.

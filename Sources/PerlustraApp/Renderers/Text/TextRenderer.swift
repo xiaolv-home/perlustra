@@ -31,6 +31,8 @@ final class TextRenderer: NSObject, Renderer, ObservableObject {
     private weak var host: RenderHost?
     private var detected: DetectedEncoding?
     private var loadTask: Task<Void, Never>?
+    private var decodeTask: Task<Void, Never>?
+    private var decodeGeneration = 0
 
     required override init() { super.init() }
 
@@ -49,24 +51,27 @@ final class TextRenderer: NSObject, Renderer, ObservableObject {
         try Task.checkCancellation()
         data = d
         let enc = await Task.detached { TextEncodingDetector.detect(d) }.value
+        try Task.checkCancellation()
         detected = enc
         let view = CodeView()
         view.wrap = wrap
         codeView = view
-        await apply(encoding: enc)
+        await apply(encoding: enc, generation: decodeGeneration)
         return view
     }
 
-    private func apply(encoding enc: DetectedEncoding) async {
+    private func apply(encoding enc: DetectedEncoding, generation: Int) async {
         guard let view = codeView else { return }
         let d = data
         let text = await Task.detached { TextEncodingDetector.decode(d, as: enc) }.value
+        guard !Task.isCancelled, generation == decodeGeneration else { return }
         encodingName = enc.name
         let lang = language ?? "plain"
         let canHighlight = SyntaxHighlighter.forLanguage(lang) != nil
         let withinLimit = d.count <= AppSettings.shared.highlightLimitBytes
         highlightState = !canHighlight ? "" : (withinLimit ? "" : "高亮已关闭（超过 \(Int(AppSettings.shared.highlightLimitMB)) MB）")
         await view.setText(text, language: lang, highlight: canHighlight && withinLimit)
+        guard !Task.isCancelled, generation == decodeGeneration else { return }
         lines = view.lineCount
         host?.rendererDidUpdate()
     }
@@ -83,14 +88,14 @@ final class TextRenderer: NSObject, Renderer, ObservableObject {
         // Index the first chunk synchronously-ish so content appears immediately, rest streams in.
         loadTask = Task { [weak self, weak view] in
             var lastUpdate = Date.distantPast
-            await Task.detached(priority: .userInitiated) {
+            let worker = Task.detached(priority: .userInitiated) {
                 idx.build(
                     progress: { frac, _ in
                         let now = Date()
                         guard now.timeIntervalSince(lastUpdate) > 0.15 || frac >= 1 else { return }
                         lastUpdate = now
                         Task { @MainActor in
-                            guard let self, let view else { return }
+                            guard let self, let view, self.largeView === view else { return }
                             view.reload()
                             self.lines = idx.lineCount
                             if frac < 1 {
@@ -101,7 +106,12 @@ final class TextRenderer: NSObject, Renderer, ObservableObject {
                             self.host?.rendererDidUpdate()
                         }
                     }, isCancelled: { Task.isCancelled })
-            }.value
+            }
+            await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
         }
         // Return as soon as the first lines are indexed.
         try await Task.sleep(nanoseconds: 120_000_000)
@@ -112,6 +122,8 @@ final class TextRenderer: NSObject, Renderer, ObservableObject {
 
     func cleanup() {
         loadTask?.cancel()
+        decodeGeneration += 1
+        decodeTask?.cancel()
         codeView?.cancel()
         largeView?.stop()
         codeView = nil
@@ -166,7 +178,13 @@ final class TextRenderer: NSObject, Renderer, ObservableObject {
 
     func reinterpret(_ enc: DetectedEncoding?) {
         guard codeView != nil else { return }
-        Task { await apply(encoding: enc ?? detected ?? .utf8) }
+        decodeTask?.cancel()
+        decodeGeneration += 1
+        let generation = decodeGeneration
+        decodeTask = Task { [weak self] in
+            guard let self else { return }
+            await self.apply(encoding: enc ?? self.detected ?? .utf8, generation: generation)
+        }
     }
 
     static let encodingChoices: [DetectedEncoding] = [

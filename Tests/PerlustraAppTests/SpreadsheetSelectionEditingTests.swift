@@ -318,6 +318,81 @@ struct SpreadsheetSelectionEditingTests {
         #expect(try SpreadsheetReader.readXLSX(url: url).sheets[0].cell(0, 0) == .text("其他程序修改"))
         #expect(host.notice?.text.contains("原文件已被其他程序修改") == true)
     }
+    @Test("公式栏提交导致重新排序时，点击仍然选中原来的工作表记录")
+    func selectionSurvivesFormulaCommit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("排序.xlsx")
+        let rows: [[CellValue]] = [[.text("名称"), .text("数量")], [.text("甲"), .number(10)], [.text("乙"), .number(20)], [.text("丙"), .number(30)]]
+        try XLSXWriter.write(sheets: [(name: "数据", rows: rows, formulas: [:]), (name: "另一页", rows: rows, formulas: [:])], to: url)
+        let r = SpreadsheetRenderer(), host = EditTestHost()
+        _ = try await r.makeView(for: FileContext(url: url), host: host)
+        defer { r.cleanup() }
+        r.history.groupsByEvent = false
+        func edit(_ action: () -> Void) {
+            r.history.beginUndoGrouping()
+            action()
+            r.history.endUndoGrouping()
+        }
+        func select(_ row: Int) {
+            let p = GridPoint(row: row, col: 1)
+            r.gridSelect([GridRect(p, p)], active: p, anchor: p)
+        }
+        edit {
+            r.setHeaderRow(true); r.sort(column: 1, ascending: true)
+        }
+        select(1)
+        #expect(r.address == "B2")
+        r.updateFormulaInput("100")
+        edit { select(2) }
+        #expect(r.address == "B3")
+        #expect(r.formulaText == "20")
+        #expect(r.sheet.cell(1, 1) == .number(100))
+        r.updateFormulaInput("200")
+        edit { r.switchSheet(1) }
+        #expect(r.workbook.sheets[0].cell(2, 1) == .number(200))
+        #expect(r.sheet.cell(2, 1) == .number(20))
+        r.switchSheet(0)
+        edit { r.clearFilters() }
+        select(2)
+        r.insertRows(below: true)
+        #expect(r.sheet.rows.count == 5)
+        r.history.undo()
+        #expect(r.sheet.rows.count == 4)
+        #expect(r.sheet.cell(1, 1) == .number(100))
+        #expect(r.sheet.cell(2, 1) == .number(200))
+        #expect(r.hasUnsavedChanges)
+        r.history.redo()
+        #expect(r.sheet.rows.count == 5)
+        r.history.undo()
+        r.history.removeAllActions()
+        edit { r.sort(column: 1, ascending: false) }
+        r.switchSheet(1)
+        select(1)
+        r.updateFormulaInput("未提交")
+        r.history.undo()
+        #expect(r.sheetIndex == 0)
+        #expect(r.formulaDraft == nil)
+        #expect(r.workbook.sheets[1].cell(1, 1) == .number(10))
+        #expect(r.sheet.cell(1, 1) == .number(100))
+    }
+
+    @Test("公式提交后多行选择按实际行映射，筛选掉的行不会误选")
+    func selectionRowMapping() {
+        let start = GridPoint(row: 1, col: 2), end = GridPoint(row: 3, col: 4)
+        let (rects, active, anchor) = SpreadsheetRenderer.selectionAfterRowChange(
+            [GridRect(start, end)], active: end, anchor: start,
+            before: [0, 1, 2, 3, 4], after: [0, 3, 4, 1])
+        #expect(
+            rects == [
+                GridRect(GridPoint(row: 1, col: 2), GridPoint(row: 1, col: 4)),
+                GridRect(GridPoint(row: 3, col: 2), GridPoint(row: 3, col: 4)),
+            ])
+        #expect(active == GridPoint(row: 1, col: 4))
+        #expect(anchor == GridPoint(row: 3, col: 2))
+    }
+
 }
 
 @MainActor

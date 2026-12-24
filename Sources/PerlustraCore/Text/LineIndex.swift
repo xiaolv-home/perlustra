@@ -6,26 +6,35 @@ public final class LineIndex: @unchecked Sendable {
     public let data: Data
     public let encoding: DetectedEncoding
     /// Byte offset of the start of each line.
-    public private(set) var starts: [Int] = []
+    private var lineStarts: [Int] = []
+    public var starts: [Int] { lock.lock(); defer { lock.unlock() }; return lineStarts }
     private let lock = NSLock()
-    public private(set) var isComplete = false
+    private var complete = false
+    private var building = false
+    public var isComplete: Bool { lock.lock(); defer { lock.unlock() }; return complete }
 
     public init(url: URL) throws {
         self.data = try Data(contentsOf: url, options: [.alwaysMapped])
         self.encoding = TextEncodingDetector.detect(data.prefix(256 * 1024))
-        starts = [encoding.bomLength]
+        lineStarts = [encoding.bomLength]
     }
 
     public init(data: Data) {
         self.data = data
         self.encoding = TextEncodingDetector.detect(data.prefix(256 * 1024))
-        starts = [encoding.bomLength]
+        lineStarts = [encoding.bomLength]
     }
 
-    public var lineCount: Int { lock.lock(); defer { lock.unlock() }; return starts.count }
+    public var lineCount: Int { lock.lock(); defer { lock.unlock() }; return lineStarts.count }
 
     /// Scans the whole file for newlines, reporting progress (0…1). Cancellable through `isCancelled`.
     public func build(progress: ((Double, Int) -> Void)? = nil, isCancelled: () -> Bool = { false }) {
+        lock.lock()
+        if complete || building { lock.unlock(); return }
+        building = true
+        lineStarts = [encoding.bomLength]
+        lock.unlock()
+        defer { lock.lock(); building = false; lock.unlock() }
         let total = data.count
         let unit = encoding.unitWidth
         let be = encoding.bigEndian
@@ -63,20 +72,21 @@ public final class LineIndex: @unchecked Sendable {
                     }
                 }
                 offset = end
-                lock.lock(); starts.append(contentsOf: local); lock.unlock()
+                lock.lock(); lineStarts.append(contentsOf: local); lock.unlock()
                 local.removeAll(keepingCapacity: true)
                 progress?(Double(offset) / Double(max(total, 1)), lineCount)
             }
         }
-        lock.lock(); isComplete = true; lock.unlock()
+        guard offset == total, !isCancelled() else { return }
+        lock.lock(); complete = true; lock.unlock()
         progress?(1, lineCount)
     }
 
     public func byteRange(ofLine i: Int) -> Range<Int>? {
         lock.lock(); defer { lock.unlock() }
-        guard i >= 0 && i < starts.count else { return nil }
-        let s = starts[i]
-        let e = i + 1 < starts.count ? starts[i + 1] : (isComplete ? data.count : min(data.count, s + 64 * 1024))
+        guard i >= 0 && i < lineStarts.count else { return nil }
+        let s = lineStarts[i]
+        let e = i + 1 < lineStarts.count ? lineStarts[i + 1] : (complete ? data.count : min(data.count, s + 64 * 1024))
         return s..<max(s, e)
     }
 

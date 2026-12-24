@@ -14,7 +14,7 @@ enum AIVision {
         let key = e.baseURL.absoluteString + "|" + e.model
         if let v = cache[key] { return v }
         let v = e.isLocal ? await askLocalServer(e) : knownVisionModel(e.model)
-        cache[key] = v
+        if !Task.isCancelled { cache[key] = v }
         return v
     }
 
@@ -39,6 +39,7 @@ enum AIVision {
             return m["type"]?.string == "vlm"
         }
         // Ollama
+        guard !Task.isCancelled else { return false }
         var req = URLRequest(url: root.appendingPathComponent("api/show"))
         req.httpMethod = "POST"
         req.httpBody = AIJSON.object(["model": .string(e.model)]).data()
@@ -59,8 +60,9 @@ enum AIVision {
         let cg: CGImage
         if url.pathExtension.lowercased() == "pdf" {
             guard let doc = PDFDocument(url: url), doc.pageCount > 0 else { throw AIError("PDF 打不开") }
-            guard let p = doc.page(at: max(0, min(page - 1, doc.pageCount - 1))) else { throw AIError("没有第 \(page) 页") }
+            guard page >= 1, page <= doc.pageCount, let p = doc.page(at: page - 1) else { throw AIError("没有第 \(page) 页（共 \(doc.pageCount) 页）") }
             let box = p.bounds(for: .mediaBox)
+            guard box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else { throw AIError("PDF 页面尺寸无效") }
             let scale = CGFloat(maxPixels) / max(box.width, box.height)
             let img = p.thumbnail(of: NSSize(width: box.width * scale, height: box.height * scale), for: .mediaBox)
             guard let c = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { throw AIError("PDF 页面渲染失败") }

@@ -149,6 +149,9 @@ final class LargeTextView: NSView, NSTableViewDataSource, NSTableViewDelegate, N
     }
 
     @objc func hideSearch() {
+        searchTask?.cancel()
+        searchStatus.stringValue = ""
+        matchCursor = -1
         searchBar.isHidden = true
         searchBarHeight.constant = 0
         query = ""
@@ -172,12 +175,22 @@ final class LargeTextView: NSView, NSTableViewDataSource, NSTableViewDelegate, N
         searchStatus.stringValue = "搜索中…"
         let idx = index
         searchTask = Task { [weak self] in
-            let found = await Task.detached(priority: .userInitiated) { () -> [Int] in
+            // Byte offsets cannot be mapped to the right rows until indexing finishes.
+            while !idx.isComplete {
+                do { try await Task.sleep(for: .milliseconds(30)) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            let worker = Task.detached(priority: .userInitiated) { () -> [Int] in
                 LargeTextView.search(idx, q, isCancelled: { Task.isCancelled })
-            }.value
+            }
+            let found = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, self.query == q, !Task.isCancelled else { return }
                 self.matches = found
                 let countText = found.count >= 100_000 ? "100000+" : String(found.count)
                 self.searchStatus.stringValue = found.isEmpty ? "无结果" : "\(countText) 处"
@@ -190,15 +203,22 @@ final class LargeTextView: NSView, NSTableViewDataSource, NSTableViewDelegate, N
     /// Byte search for the query encoded the same way as the file (fast path),
     /// falling back to decoding each line for case-insensitive ASCII.
     nonisolated static func search(_ idx: LineIndex, _ q: String, isCancelled: () -> Bool) -> [Int] {
+        guard idx.isComplete else { return [] }
         var result: [Int] = []
         let data = idx.data
         let encodings: [Data] = [q, q.lowercased(), q.uppercased(), q.capitalized].compactMap { $0.data(using: idx.encoding.encoding) }
         var seen = Set<Int>()
         for needle in Set(encodings) where !needle.isEmpty {
-            var start = data.startIndex
+            if result.count >= 100_000 { break }
+            var start = data.startIndex + idx.encoding.bomLength
             while start < data.endIndex, let r = data.range(of: needle, in: start..<data.endIndex) {
                 if isCancelled() { return [] }
-                let line = lineFor(byte: r.lowerBound - data.startIndex, in: idx)
+                let offset = r.lowerBound - data.startIndex
+                if (offset - idx.encoding.bomLength) % idx.encoding.unitWidth != 0 {
+                    start = r.lowerBound + 1
+                    continue
+                }
+                let line = lineFor(byte: offset, in: idx)
                 if seen.insert(line).inserted { result.append(line) }
                 if result.count >= 100_000 { break }
                 // Skip to next line to avoid duplicates on long lines.

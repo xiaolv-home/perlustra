@@ -27,6 +27,11 @@ struct DocumentFileVersion: Equatable, Sendable {
         changedNanoseconds = status.st_ctimespec.tv_nsec
     }
 
+    /// A content comparison is only meaningful for the same, unchanged-size file.
+    func hasSameIdentityAndSize(as other: Self) -> Bool {
+        volume == other.volume && fileNumber == other.fileNumber && size == other.size
+    }
+
     /// A missing destination can be created. A directory, dangling link, or unreadable path
     /// must not be treated as missing.
     static func read(at url: URL) throws -> Self? {

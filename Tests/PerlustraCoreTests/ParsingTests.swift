@@ -177,6 +177,21 @@ struct LineIndexTests {
         #expect(idx.line(2) == "丙")
     }
 
+    @Test("中途取消的索引不会伪装为已完成，可以重新建立")
+    func cancellationAndRetry() {
+        let data = Data((String(repeating: "a\n", count: 4_200_000) + "last").utf8)
+        let idx = LineIndex(data: data)
+        var cancelled = false
+        idx.build(progress: { _, _ in cancelled = true }, isCancelled: { cancelled })
+        #expect(!idx.isComplete)
+        idx.build()
+        #expect(idx.isComplete)
+        #expect(idx.lineCount == 4_200_001)
+        #expect(idx.line(idx.lineCount - 1) == "last")
+        idx.build()
+        #expect(idx.lineCount == 4_200_001)
+    }
+
     @Test("超长行被截断显示")
     func longLine() {
         let idx = LineIndex(data: Data(String(repeating: "x", count: 100_000).utf8))

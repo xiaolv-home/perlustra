@@ -32,12 +32,13 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
     private var savedText = ""
     /// The text the reading page shows.
     private var renderedText: String?
-    private var fileVersion: DocumentFileVersion?
+    private var fileVersion: MarkdownFileStore.Version?
     private var saveTask: Task<Void, Never>?
     private var saveGeneration = 0
     private var retired = false
     private var autosaveTimer: Timer?
     private var switching: Task<Void, Never>?
+    private var pendingFormats: [String] = []
     private var displayedMode = MarkdownRenderer.readMode
     private var replaceTask: Task<Void, Never>?
     /// How many characters are selected in the writer.
@@ -171,10 +172,12 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
     override func modeDidChange(from old: Int) {
         switching?.cancel()
         let target = mode
+        if target != Self.writeMode { pendingFormats.removeAll() }
         guard !retired else { return }
         guard target != displayedMode else {
             switching = nil
             applyMode()
+            applyPendingFormats()
             return
         }
         switching = Task { [weak self] in
@@ -220,14 +223,17 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
             self.switching = nil
             self.differsFromSaved = self.sourceText != self.savedText
             self.applyMode()
+            self.applyPendingFormats()
             if self.differsFromSaved && (self.isDraft || AppSettings.shared.markdownAutosave) { self.scheduleAutosave() }
         }
     }
 
-    /// The text as the given view has it now.
-    private func collectText(from m: Int) async {
-        if m == Self.writeMode, let w = writer { sourceText = await w.value() }
-        if m == sourceMode, let c = code { sourceText = c.textView.string }
+    /// Read the view that actually owns the current text. During a transition
+    /// the selected mode may already refer to a stale or unfilled editor.
+    private func collectText() async {
+        while let change = switching, !retired { await change.value }
+        if displayedMode == Self.writeMode, let w = writer { sourceText = await w.value() }
+        if displayedMode == sourceMode, sourceIsFilled, let c = code { sourceText = c.textView.string }
     }
 
     /// ⌘/ (Typora): document ⇄ source.
@@ -244,8 +250,19 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
             host?.showNotice("这份文档太长，请在源码里修改。", style: .info, action: nil)
             return
         }
-        if mode != Self.writeMode { mode = Self.writeMode }
-        writer?.command(command)
+        if mode == Self.writeMode && displayedMode == Self.writeMode && switching == nil {
+            writer?.command(command)
+        } else {
+            pendingFormats.append(command)
+            if mode != Self.writeMode { mode = Self.writeMode }
+        }
+    }
+
+    private func applyPendingFormats() {
+        guard displayedMode == Self.writeMode, mode == Self.writeMode, let writer else { return }
+        let commands = pendingFormats
+        pendingFormats.removeAll()
+        for command in commands { writer.command(command) }
     }
 
     func performFormatCommand(_ command: String) {
@@ -291,26 +308,31 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
 
     /// The exact text now, from whichever view is showing.
     func documentText() async -> String {
-        await collectText(from: mode)
+        await collectText()
         return currentSource
     }
 
     /// Puts new text in the view on screen (an undoable step in the writer and the source).
     func replaceDocument(_ text: String) {
         sourceText = text
-        switch mode {
+        switch displayedMode {
         case Self.writeMode: writer?.setValue(text)
         case sourceMode:
-            if let c = code { c.replaceText(in: NSRange(location: 0, length: (c.textView.string as NSString).length), with: text) }
+            if sourceIsFilled, let c = code {
+                c.replaceText(in: NSRange(location: 0, length: (c.textView.string as NSString).length), with: text)
+            } else {
+                Task { await reloadSource(text) }
+            }
         default: Task { await render(text) }
         }
+        if mode != displayedMode { modeDidChange(from: displayedMode) }
         edited()
     }
 
     override func sourceDidChange(_ text: String) { edited() }
 
     /// The text now (the source editor's while it is showing).
-    override var currentSource: String { mode == sourceMode && sourceIsFilled ? (code?.textView.string ?? sourceText) : sourceText }
+    override var currentSource: String { displayedMode == sourceMode && sourceIsFilled ? (code?.textView.string ?? sourceText) : sourceText }
 
     private func edited() {
         differsFromSaved = sourceText != savedText
@@ -331,7 +353,8 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
 
     /// While writing, ←/→ move the caret. The editor is a web page, which the app's file
     /// switching shortcut does not recognise as a text field (源码 mode is one already).
-    var wantsArrowKeys: Bool { mode == Self.writeMode }
+    var wantsArrowKeys: Bool { displayedMode == Self.writeMode }
+    var documentUndoManager: UndoManager? { displayedMode == sourceMode ? code?.editHistory : nil }
 
     /// The tab strip asks on every redraw: comparing whole documents each time would be felt. In the
     /// source view the text can be ahead of the last report, so there it is always compared.
@@ -368,7 +391,7 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
                 }
                 let shown = self.currentSource
                 let inPlace = dest.resolvingSymlinksInPath().standardizedFileURL == url.resolvingSymlinksInPath().standardizedFileURL
-                let expected = inPlace ? self.fileVersion : try DocumentFileVersion.read(at: dest.resolvingSymlinksInPath())
+                let expected = inPlace ? self.fileVersion : try MarkdownFileStore.Version.destination(at: dest)
                 guard !inPlace || expected != nil else { throw SaveError("原文件版本未知，请另存为副本") }
                 let snapshot = MarkdownFileStore(original: self.diskText, baseline: self.savedText, edited: shown, format: self.format)
                 let draft = self.isDraft && !inPlace ? url : nil
@@ -417,7 +440,7 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
             self.write(to: dest) { ok in
                 guard ok else { completion(false); return }
                 if dest.standardizedFileURL != draft.standardizedFileURL, let version = self.fileVersion,
-                    version == DocumentFileVersion(at: draft)
+                    version.file == DocumentFileVersion(at: draft)
                 {
                     MarkdownDrafts.discard(draft)
                 }
@@ -434,7 +457,7 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
         guard let url, let window = host?.window else { return }
         Task { [weak self] in
             guard let self else { return }
-            await self.collectText(from: self.mode)
+            await self.collectText()
             if self.isDraft { self.saveDraftAs { _ in }; return }
             let panel = NSSavePanel()
             panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
@@ -458,7 +481,7 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
         guard let window = host?.window else { return }
         Task { [weak self] in
             guard let self else { return }
-            await self.collectText(from: self.mode)
+            await self.collectText()
             let panel = NSSavePanel()
             panel.allowedContentTypes = [UTType(filenameExtension: ext) ?? .data]
             panel.directoryURL = self.isDraft ? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first : self.folder
@@ -483,6 +506,7 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
         retired = true
         switching?.cancel()
         switching = nil
+        pendingFormats.removeAll()
         counter.cancel()
         autosaveTimer?.invalidate()
         saveTask?.cancel()
@@ -494,7 +518,7 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
         willBeReplaced()
         // A draft nobody wrote anything in is not kept.
         if isDraft, let url, diskText.isEmpty, currentSource.isEmpty, let fileVersion,
-            fileVersion == DocumentFileVersion(at: url)
+            fileVersion.file == DocumentFileVersion(at: url)
         {
             MarkdownDrafts.discard(url)
         }
@@ -548,32 +572,5 @@ final class MarkdownRenderer: WebDocumentRenderer, Renderer, FormatCommandHandli
         case .toggleSource: toggleWriteSource()
         default: webPerform(c)
         }
-    }
-}
-
-struct MarkdownControls: View {
-    @ObservedObject var r: MarkdownRenderer
-
-    private var showsSource: Binding<Int> {
-        Binding(get: { r.mode == r.sourceMode ? 1 : 0 }, set: { r.mode = $0 == 1 ? r.sourceMode : r.documentMode })
-    }
-
-    var body: some View {
-        HStack(spacing: 4) {
-            LensSegment(options: ["文档", "源码"], selection: showsSource)
-            if r.mode == MarkdownRenderer.writeMode {
-                LensButton(symbol: "list.bullet.indent", help: "大纲（⌃⌘1）", active: r.outline) { r.toggleOutline() }
-            }
-            LensButton(symbol: "magnifyingglass", help: "查找（⌘F）") { r.showFind() }
-            Menu {
-                Button("导出为 Word（.docx）…") { r.export(as: "docx") }
-                Button("导出为 PDF…") { r.export(as: "pdf") }
-                Button("导出为网页（.html）…") { r.export(as: "html") }
-            } label: {
-                Image(systemName: "square.and.arrow.up").font(.system(size: 12, weight: .medium))
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("导出")
-        }
-        .fixedSize()
     }
 }

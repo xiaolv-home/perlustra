@@ -38,9 +38,11 @@ final class FolderBrowser: ObservableObject {
     private var listingIncludesHidden = false
     private var revision = 0
     private var watchRevision = 0
+    private let remembersDirectory: Bool
     private static let lastDirKey = "lastBrowseDir"
 
-    init() {
+    init(remembersDirectory: Bool = true) {
+        self.remembersDirectory = remembersDirectory
         let last = UserDefaults.standard.string(forKey: Self.lastDirKey).map { URL(fileURLWithPath: $0) }
         let start =
             last.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
@@ -56,8 +58,12 @@ final class FolderBrowser: ObservableObject {
 
     func show(_ folder: URL) {
         let d = folder.standardizedFileURL
+        if dir != d {
+            items = []
+            canCreateFiles = false
+        }
         dir = d
-        if !AppEnvironment.isScripted { UserDefaults.standard.set(d.path, forKey: Self.lastDirKey) }
+        if remembersDirectory && !AppEnvironment.isScripted { UserDefaults.standard.set(d.path, forKey: Self.lastDirKey) }
         reload()
     }
 
@@ -111,13 +117,24 @@ final class FolderBrowser: ObservableObject {
         watcher = nil
         Task { [weak self] in
             let descriptor = await Task.detached(priority: .utility) { open(d.path, O_EVTONLY) }.value
-            guard descriptor >= 0 else { return }
+            guard descriptor >= 0 else {
+                if let self, self.watchRevision == current { self.watched = nil }
+                return
+            }
             guard let self, self.watchRevision == current else {
                 close(descriptor)
                 return
             }
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: [.write, .delete, .rename], queue: .main)
-            source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.scheduleReload() } }
+            source.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.watchRevision == current else { return }
+                    if let flags = self.watcher?.data, !flags.intersection([.delete, .rename]).isEmpty {
+                        self.watched = nil
+                    }
+                    self.scheduleReload()
+                }
+            }
             source.setCancelHandler { close(descriptor) }
             source.resume()
             self.watcher = source

@@ -12,14 +12,19 @@ extension SpreadsheetRenderer {
 
     func gridSelection() -> (rects: [GridRect], active: GridPoint, anchor: GridPoint) { (rects, active, anchor) }
 
-    func gridSelect(_ r: [GridRect], active a: GridPoint, anchor an: GridPoint) {
+    func gridSelect(_ requested: [GridRect], active requestedActive: GridPoint, anchor requestedAnchor: GridPoint) {
+        let previousRows = formulaDraft == nil ? nil : visible
         commitPendingFormulaInput()
+        let (mappedRects, mappedActive, mappedAnchor) =
+            previousRows.map {
+                Self.selectionAfterRowChange(requested, active: requestedActive, anchor: requestedAnchor, before: $0, after: visible)
+            } ?? (requested, requestedActive, requestedAnchor)
         // Only selections made in the cells grow to include merged areas. A header
         // selection keeps its exact rows or columns, even through a merged title.
-        let r = r.map { $0.kind == .cells ? expandedToMerges($0) : $0 }
+        let r = mappedRects.map { $0.kind == .cells ? expandedToMerges($0) : $0 }
         let cellRange = r.last?.kind == .cells
-        let a = cellRange ? (mergeArea(row: a.row, col: a.col)?.topLeft ?? a) : a
-        let an = cellRange ? (mergeArea(row: an.row, col: an.col)?.topLeft ?? an) : an
+        let a = cellRange ? (mergeArea(row: mappedActive.row, col: mappedActive.col)?.topLeft ?? mappedActive) : mappedActive
+        let an = cellRange ? (mergeArea(row: mappedAnchor.row, col: mappedAnchor.col)?.topLeft ?? mappedAnchor) : mappedAnchor
         var dirtyRect = NSRect.null
         for g in rects + r { if let rr = layout.rect(g) { dirtyRect = dirtyRect.union(rr) } }
         if let old = activeOutline(at: active, kind: rects.last?.kind) { dirtyRect = dirtyRect.union(old) }
@@ -29,6 +34,36 @@ extension SpreadsheetRenderer {
         anchor = an
         if !dirtyRect.isNull { grid.invalidate(dirtyRect) }
         selectionChanged()
+    }
+
+    /// Committing a formula-bar edit may re-sort or filter the rows before
+    /// a click is handled. Preserve the sheet rows that were actually clicked.
+    static func selectionAfterRowChange(
+        _ rects: [GridRect], active: GridPoint, anchor: GridPoint, before: [Int], after: [Int]
+    ) -> ([GridRect], GridPoint, GridPoint) {
+        guard before != after else { return (rects, active, anchor) }
+        let fallback = GridPoint(row: max(0, min(active.row, after.count - 1)), col: active.col)
+        guard !after.isEmpty else { return ([GridRect(fallback, fallback)], fallback, fallback) }
+        let positions = Dictionary(uniqueKeysWithValues: after.enumerated().map { ($0.element, $0.offset) })
+        func map(_ point: GridPoint) -> GridPoint? {
+            guard before.indices.contains(point.row), let row = positions[before[point.row]] else { return nil }
+            return GridPoint(row: row, col: point.col)
+        }
+        var mapped: [GridRect] = []
+        for rect in rects {
+            if rect.kind == .columns {
+                mapped.append(GridRect(GridPoint(row: 0, col: rect.c0), GridPoint(row: after.count - 1, col: rect.c1), kind: .columns))
+                continue
+            }
+            let rows = before.indices.clamped(to: rect.r0..<(rect.r1 + 1)).compactMap { positions[before[$0]] }
+            for run in Self.runs(Set(rows)).reversed() {
+                mapped.append(
+                    GridRect(GridPoint(row: run.lowerBound, col: rect.c0), GridPoint(row: run.upperBound - 1, col: rect.c1), kind: rect.kind))
+            }
+        }
+        guard let first = mapped.first else { return ([GridRect(fallback, fallback)], fallback, fallback) }
+        let newActive = map(active) ?? GridPoint(row: first.r0, col: active.col)
+        return (mapped, newActive, map(anchor) ?? newActive)
     }
 
     func activeOutline(at point: GridPoint, kind: GridRect.Kind?) -> NSRect? {

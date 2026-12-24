@@ -42,12 +42,12 @@ body {
   margin: 0;
   background: var(--paper);
   color: var(--ink);
-  font: 17px/1.78 var(--serif);
+  font: calc(17px + var(--document-font-increase))/1.78 var(--serif);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   font-feature-settings: "kern", "liga", "onum";
 }
-.proof { max-width: 740px; margin: 0 auto; padding: 64px 56px 96px; }
+.proof { box-sizing: border-box; margin: 0; padding: 64px var(--document-gutter) 96px; }
 
 /* Headings: serif display sizes with tight tracking; h3+ switch to spaced small sans. */
 h1, h2, h3, h4, h5, h6 { color: var(--ink); line-height: 1.25; margin: 2.2em 0 .7em; }
@@ -95,9 +95,9 @@ blockquote {
 code { font: .84em/1.5 var(--mono); background: var(--tint); padding: .12em .35em; border-radius: 3px; }
 pre {
   position: relative; background: var(--tint); padding: 1.15em 1.3em; overflow: auto; border-radius: 3px;
-  border-left: 2px solid var(--rule); font-size: 14px;
+  border-left: 2px solid var(--rule); font-size: calc(14px + var(--document-font-increase));
 }
-pre code { background: none; padding: 0; font-size: 13px; line-height: 1.6; }
+pre code { background: none; padding: 0; font-size: calc(13px + var(--document-font-increase)); line-height: 1.6; }
 pre[data-lang]::after {
   content: attr(data-lang); position: absolute; top: .55em; right: .9em;
   font: 600 9.5px var(--sans); letter-spacing: .18em; text-transform: uppercase; color: var(--ink-3);
@@ -110,7 +110,7 @@ pre[data-lang]::after {
 .hljs-title, .hljs-type, .hljs-class .hljs-title, .hljs-attr, .hljs-attribute { font-weight: 600; }
 .hljs-deletion { color: var(--ember); }
 
-table { border-collapse: collapse; width: 100%; font: 14px/1.5 var(--sans); font-variant-numeric: tabular-nums; }
+table { border-collapse: collapse; width: 100%; font: calc(14px + var(--document-font-increase))/1.5 var(--sans); font-variant-numeric: tabular-nums; }
 th { text-align: left; font-weight: 600; font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-2);
   border-bottom: 1px solid var(--ink); padding: .5em .8em .5em 0; }
 td { border-bottom: 0.5px solid var(--rule); padding: .55em .8em .55em 0; vertical-align: top; }

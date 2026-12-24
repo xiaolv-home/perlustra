@@ -19,8 +19,13 @@ final class WebFindBar: NSView, NSSearchFieldDelegate {
     private let replaceField = NSTextField()
     private let status = NSTextField(labelWithString: "")
     private var replaceRow: NSStackView!
-    weak var webView: WKWebView?
-    weak var driver: WebFindDriver?
+    weak var webView: WKWebView? {
+        didSet { if webView !== oldValue { requestGeneration += 1 } }
+    }
+    weak var driver: WebFindDriver? {
+        didSet { if driver !== oldValue { requestGeneration += 1 } }
+    }
+    private var requestGeneration = 0
     var onClose: (() -> Void)?
 
     static let height: CGFloat = 38
@@ -81,7 +86,10 @@ final class WebFindBar: NSView, NSSearchFieldDelegate {
 
     @objc func next() { find(step: 1) }
     @objc func previous() { find(step: -1) }
-    @objc func close() { onClose?() }
+    @objc func close() {
+        requestGeneration += 1
+        onClose?()
+    }
 
     func controlTextDidChange(_ note: Notification) {
         if note.object as? NSSearchField === field, driver != nil { find(step: 0) }
@@ -91,35 +99,61 @@ final class WebFindBar: NSView, NSSearchFieldDelegate {
         status.stringValue = field.stringValue.isEmpty ? "" : r.total == 0 ? "无结果" : "\(r.current) / \(r.total)"
     }
 
+    private func nextRequest() -> Int {
+        requestGeneration += 1
+        return requestGeneration
+    }
+
+    private func isCurrent(_ request: Int, query: String) -> Bool {
+        !isHidden && request == requestGeneration && field.stringValue == query
+    }
+
     private func find(step: Int) {
+        let query = field.stringValue
+        let request = nextRequest()
         if let driver {
-            Task { @MainActor in show(await driver.search(field.stringValue, step: step)) }
+            Task { @MainActor [weak self] in
+                guard let self, self.driver === driver, self.field.stringValue == query, !self.isHidden else { return }
+                let result = await driver.search(query, step: step)
+                if self.isCurrent(request, query: query) { self.show(result) }
+            }
             return
         }
-        guard let wv = webView, !field.stringValue.isEmpty else { return }
+        guard let wv = webView, !query.isEmpty else { status.stringValue = ""; return }
         let cfg = WKFindConfiguration()
         cfg.backwards = step < 0
         cfg.caseSensitive = false
         cfg.wraps = true
-        wv.find(field.stringValue, configuration: cfg) { [weak self] r in
-            self?.status.stringValue = r.matchFound ? "" : "无结果"
+        wv.find(query, configuration: cfg) { [weak self] result in
+            guard let self, self.isCurrent(request, query: query) else { return }
+            self.status.stringValue = result.matchFound ? "" : "无结果"
         }
     }
 
     @objc private func replaceOne() {
-        guard let driver, !field.stringValue.isEmpty else { return }
-        Task { @MainActor in show(await driver.replaceCurrent(field.stringValue, with: replaceField.stringValue)) }
+        let query = field.stringValue, replacement = replaceField.stringValue
+        guard let driver, !query.isEmpty else { return }
+        let request = nextRequest()
+        Task { @MainActor [weak self] in
+            guard let self, self.driver === driver, !self.isHidden else { return }
+            let result = await driver.replaceCurrent(query, with: replacement)
+            if self.isCurrent(request, query: query) { self.show(result) }
+        }
     }
 
     @objc private func replaceEvery() {
-        guard let driver, !field.stringValue.isEmpty else { return }
-        Task { @MainActor in
-            let n = await driver.replaceAll(field.stringValue, with: replaceField.stringValue)
-            status.stringValue = n == 0 ? "无结果" : "已替换 \(n) 处"
+        let query = field.stringValue, replacement = replaceField.stringValue
+        guard let driver, !query.isEmpty else { return }
+        let request = nextRequest()
+        Task { @MainActor [weak self] in
+            guard let self, self.driver === driver, !self.isHidden else { return }
+            let n = await driver.replaceAll(query, with: replacement)
+            if self.isCurrent(request, query: query) { self.status.stringValue = n == 0 ? "无结果" : "已替换 \(n) 处" }
         }
     }
 
     #if DEBUG
+        var debugStatus: String { status.stringValue }
         func debugSet(find: String, replace: String) {
             field.stringValue = find
             replaceField.stringValue = replace

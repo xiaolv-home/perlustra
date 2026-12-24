@@ -28,6 +28,12 @@ import AppKit
                 {
                     if !window.performKeyEquivalent(with: e) { window.sendEvent(e) }
                 }
+            case "rapidMode":
+                for value in arg.split(separator: ",") {
+                    if let next = Int(value) { mode = next; await Task.yield() }
+                }
+            case "sourceUndo": documentUndoManager?.undo()
+            case "sourceRedo": documentUndoManager?.redo()
             case "paste": print("MD paste action", NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil))
             case "save": saveChanges { ok in print("MD saved", ok) }
             case "find":
@@ -45,6 +51,11 @@ import AppKit
             case "status": print("STATUS", statusText)
             case "appearance":
                 AppSettings.shared.appearance = AppAppearance(rawValue: arg) ?? .system
+            case "magnify":
+                // Trackpad magnification changes the visual viewport independently of page zoom.
+                if let web = activeWebView, let factor = Double(arg), (1...3).contains(factor) {
+                    web.setMagnification(factor, centeredAt: .zero)
+                }
             case "js":
                 let r = try? await activeWebView?.evaluateJavaScript(arg)
                 print("MD js → \(String(describing: r).prefix(600))")

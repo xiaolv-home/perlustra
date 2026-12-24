@@ -39,6 +39,7 @@ final class AISession: ObservableObject {
     /// The saved conversation this is (nil until the first message).
     @Published private(set) var conversation: AIConversation?
     private var task: Task<Void, Never>?
+    private var resetAfterRun = false
     private var approvals: [UUID: CheckedContinuation<Bool, Never>] = [:]
 
     init() {}
@@ -46,7 +47,16 @@ final class AISession: ObservableObject {
     var isEmpty: Bool { items.isEmpty }
 
     func newChat() {
-        stop()
+        if running {
+            resetAfterRun = true
+            stop()
+            return
+        }
+        clearConversation()
+    }
+
+    private func clearConversation() {
+        resetAfterRun = false
         history = []
         items = []
         statusLine = ""
@@ -74,7 +84,10 @@ final class AISession: ObservableObject {
     }
 
     func deleteConversation(_ id: UUID) {
-        if conversation?.id == id { newChat() }
+        if conversation?.id == id {
+            newChat()
+            conversation = nil
+        }
         AIConversations.shared.delete(id)
     }
 
@@ -90,7 +103,12 @@ final class AISession: ObservableObject {
 
     func stop() {
         task?.cancel()
-        for (_, c) in approvals { c.resume(returning: false) }
+        let pending = items.compactMap { item -> AIApproval? in
+            if case .approval(let approval, nil) = item.kind { return approval }
+            return nil
+        }
+        pending.forEach { decide($0, false) }
+        for (_, continuation) in approvals { continuation.resume(returning: false) }
         approvals = [:]
     }
 
@@ -102,6 +120,7 @@ final class AISession: ObservableObject {
     }
 
     func send(_ text: String) {
+        guard !running, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let config = AIConfig.shared
         let endpoint: AIEndpoint
         do { endpoint = try debugEndpoint ?? config.endpoint() } catch {
@@ -155,8 +174,13 @@ final class AISession: ObservableObject {
         statusLine = "思考中…"
         // The run holds the session until it ends (a window closing stops it first).
         let session = self
+        let toolbox = AIToolbox(
+            document: doc, workspace: workspace, skills: skills, allowCommands: allowCommands,
+            approve: { a in await session.ask(a) })
         task = Task {
             let vision = await AIVision.supports(endpoint)
+            if Task.isCancelled { session.finishRun(); return }
+            toolbox.vision = vision
             var user = AIMessage.user(message)
             if !pictures.isEmpty {
                 if vision {
@@ -170,10 +194,8 @@ final class AISession: ObservableObject {
             }
             session.history.append(user)
             session.save()
-            let toolbox = AIToolbox(
-                document: doc, workspace: session.workspace, skills: skills, allowCommands: allowCommands, vision: vision,
-                approve: { a in await session.ask(a) })
             do {
+                try Task.checkCancellation()
                 try await AIAgent.run(
                     client: client, system: system, history: session.history, tools: toolbox.specs,
                     runTool: { call, args in await toolbox.run(call, args) },
@@ -224,6 +246,7 @@ final class AISession: ObservableObject {
         task = nil
         streamingID = nil
         reasoningID = nil
+        if resetAfterRun { clearConversation() }
     }
 
     fileprivate func note(_ text: String, isError: Bool) {
@@ -311,6 +334,7 @@ final class AISession: ObservableObject {
     #endif
 
     fileprivate func ask(_ a: AIApproval) async -> Bool {
+        guard !Task.isCancelled, running else { return false }
         items.append(AIItem(kind: .approval(a, decided: debugAutoApprove)))
         if let auto = debugAutoApprove { return auto }
         statusLine = "等你确认…"

@@ -14,7 +14,7 @@ extension ViewerWindowController: SidebarHost {
     private func tabs(under url: URL) -> [ViewerModel] {
         let path = url.standardizedFileURL.path
         return tabs.docs.filter { doc in
-            guard let open = doc.file?.url.standardizedFileURL.path else { return false }
+            guard let open = doc.requestedURL?.standardizedFileURL.path else { return false }
             return open == path || open.hasPrefix(path + "/")
         }
     }
@@ -53,7 +53,7 @@ extension ViewerWindowController: SidebarHost {
     func performTrash(_ url: URL) {
         // Found before the move: a path can't be resolved the same way once nothing is there.
         let affected = tabs(under: url)
-        let reopen = affected.compactMap { $0.file?.url }
+        let reopen = affected.compactMap { $0.requestedURL }
         do {
             let inTrash = try FileOperations.moveToTrash(url)
             for doc in affected { closeTab(doc) }
@@ -104,7 +104,7 @@ extension ViewerWindowController: SidebarHost {
             let target = try FileOperations.rename(url, to: name)
             let oldPath = url.standardizedFileURL.path
             for doc in affected {
-                guard let open = doc.file?.url.standardizedFileURL.path else { continue }
+                guard let open = doc.requestedURL?.standardizedFileURL.path else { continue }
                 doc.open(URL(fileURLWithPath: target.path + open.dropFirst(oldPath.count)))
             }
             browser.reload()

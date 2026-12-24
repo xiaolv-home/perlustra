@@ -102,6 +102,7 @@ enum RenderError: LocalizedError {
 @MainActor
 protocol RenderHost: AnyObject {
     var window: NSWindow? { get }
+    var isCurrentDocument: Bool { get }
     /// Report progress for long loads. `nil` hides the indicator.
     func reportProgress(_ fraction: Double?, label: String?)
     /// Ask the window to try the next renderer in the chain (e.g. AVFoundation could not decode).
@@ -113,6 +114,10 @@ protocol RenderHost: AnyObject {
     func rendererDidUpdate()
     func open(_ url: URL)
     func openInNewTab(_ url: URL)
+}
+
+extension RenderHost {
+    var isCurrentDocument: Bool { true }
 }
 
 struct Notice: Identifiable {

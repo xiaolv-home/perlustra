@@ -1,0 +1,6 @@
+/* Keep the usual reading column on laptop-size windows, then let it grow with
+   the document area. A cap keeps lines readable on ultrawide monitors. */
+:root {
+  --document-gutter: max(clamp(20px, 4vw, 44px), min(13%, calc((100% - 860px) / 2)), calc((100% - 1800px) / 2));
+  --document-font-increase: clamp(0px, calc(.25vw - 3px), 3px);
+}

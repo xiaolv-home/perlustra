@@ -293,6 +293,7 @@ final class SQLiteRenderer: NSObject, Renderer {
     private var countTask: Task<Void, Never>?
     private let countCancel = SQLiteCancellation()
     private var selectedIndex: Int?
+    private var loadedSampleIndex: Int?
 
     required override init() { super.init() }
 
@@ -406,7 +407,7 @@ final class SQLiteRenderer: NSObject, Renderer {
             }.value
             guard let self, !Task.isCancelled else { return }
             self.list.setCounts(counts ?? [:])
-            if let i = self.selectedIndex { self.updateHeader(at: i, shown: nil) }
+            if let i = self.selectedIndex, self.loadedSampleIndex == i { self.updateHeader(at: i, shown: nil) }
             self.host?.rendererDidUpdate()
         }
     }
@@ -414,11 +415,12 @@ final class SQLiteRenderer: NSObject, Renderer {
     private func selectTable(at index: Int) {
         guard let db = database, db.tables.indices.contains(index) else { return }
         selectedIndex = index
+        loadedSampleIndex = nil
+        data.setSample(nil)
         let t = db.tables[index]
         if let problem = t.problem {
             sampleCancel?.cancel()
             sampleTask?.cancel()
-            data.setSample(nil)
             dataHeader?.stringValue = "\(t.name) 读不出来：\(problem)"
             return
         }
@@ -456,12 +458,13 @@ final class SQLiteRenderer: NSObject, Renderer {
                 let s = try await Task.detached(priority: .userInitiated) {
                     try SQLiteReader.sample(url: url, table: name, limit: limit, cancel: cancel)
                 }.value
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.selectedIndex == index else { return }
                 self.data.setSample(s, columns: t.columns)
+                self.loadedSampleIndex = index
                 self.updateHeader(at: index, shown: s.rows.count)
                 self.host?.rendererDidUpdate()
             } catch {
-                guard let self, !Task.isCancelled, !cancel.isCancelled else { return }
+                guard let self, !Task.isCancelled, !cancel.isCancelled, self.selectedIndex == index else { return }
                 self.data.setSample(nil)
                 let why = (error as? LocalizedError)?.errorDescription ?? "读取失败"
                 self.dataHeader?.stringValue = "\(name) · \(why)"

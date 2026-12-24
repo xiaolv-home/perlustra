@@ -37,6 +37,7 @@ final class IWorkRenderer: Renderer {
             let q = QuickLookRenderer()
             ql = q
             swap.show(try await q.makeView(for: file, host: host))
+            try Task.checkCancellation()
             startExport()
         } else if let img = await Task.detached(operation: { DocumentExporter.embeddedPreview(file.url, isDirectory: file.isDirectory) }).value {
             stage = "内嵌预览图"
@@ -101,6 +102,8 @@ final class IWorkRenderer: Renderer {
         ql = nil
         host.rendererDidUpdate()
     }
+
+    func willBeReplaced() { exportTask?.cancel() }
 
     func cleanup() {
         exportTask?.cancel()

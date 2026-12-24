@@ -49,10 +49,11 @@ struct GuillocheLayout: Equatable {
     init(width: Float, height: Float, titleEnd: Float) {
         self.width = width
         self.height = height
-        lensRadius = min(max(height * 0.165, 40), 62)
-        let restX = max(width * 0.68, titleEnd + lensRadius + 40)
-        lensRest = SIMD2(min(restX, width - lensRadius - 12), Self.ribbonCenter(atX: restX, width: width, height: height))
-        reachStart = titleEnd + 30
+        let upperRadius = min(82, max(62, width * 0.04))
+        lensRadius = min(max(height * 0.165, 40), upperRadius)
+        let restX = min(max(width * 0.68, titleEnd + lensRadius + 40), width - lensRadius - 12)
+        lensRest = SIMD2(restX, Self.ribbonCenter(atX: restX, width: width, height: height))
+        reachStart = min(titleEnd + lensRadius + 12, width - lensRadius - 10)
     }
 
     /// The height of the middle of the band of lines. The shader's `curve` at its middle line, so that
@@ -188,8 +189,8 @@ final class GuillocheCanvasView: MTKView {
     /// Where the title and buttons end, in points; the lines and the loupe keep clear of them.
     var titleEnd: Float = 300 {
         didSet {
-            guard titleEnd != oldValue else { return }
-            if !following { lens.target = layoutNow.lensRest; lens.settle() }
+            guard titleEnd != oldValue, bounds.width > 0, bounds.height > 0 else { return }
+            settleLens(in: layoutNow)
             refresh()
         }
     }
@@ -336,11 +337,17 @@ final class GuillocheCanvasView: MTKView {
         if !positioned {
             positioned = true
             lens = SpringValue(layout.lensRest)
-        } else if !following {
-            lens.target = layout.lensRest
-            lens.settle()
+        } else {
+            settleLens(in: layout)
         }
         refresh()
+    }
+
+    /// Resizing the stage or moving the title's exclusion boundary must keep even
+    /// a pointer-following loupe inside the new geometry.
+    private func settleLens(in layout: GuillocheLayout) {
+        lens.target = following ? layout.lensPosition(forPointer: lens.target) : layout.lensRest
+        lens.settle()
     }
 
     private var isMoving: Bool {

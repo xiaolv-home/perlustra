@@ -131,7 +131,7 @@ final class AppDelegate: NSObject, AppActions, NSApplicationDelegate, NSMenuDele
             }
         }
         guard let host = host ?? (NSApp.keyWindow?.windowController as? ViewerWindowController) ?? windows.first ?? newWindow() else { return }
-        if host.model.file == nil, host.model.renderer == nil {
+        if host.model.requestedURL == nil {
             host.open(url)
         } else {
             host.addTab(url)
@@ -147,9 +147,9 @@ final class AppDelegate: NSObject, AppActions, NSApplicationDelegate, NSMenuDele
         } else {
             for (i, u) in urls.enumerated() {
                 // Reuse an empty window (e.g. the launch window) for the first file.
-                if i == 0, let empty = windows.first(where: { $0.model.file == nil }) {
+                if i == 0, let empty = windows.first(where: { $0.model.requestedURL == nil }) {
                     empty.open(u)
-                } else if i == 0, let pw = preferredWindow, preferredWindow?.model.file == nil {
+                } else if i == 0, let pw = preferredWindow, preferredWindow?.model.requestedURL == nil {
                     pw.open(u)
                 } else {
                     newWindow()?.open(u)
@@ -191,7 +191,7 @@ final class AppDelegate: NSObject, AppActions, NSApplicationDelegate, NSMenuDele
     private func openDraft(_ url: URL) {
         if let wc = NSApp.keyWindow?.windowController as? ViewerWindowController ?? windows.first {
             wc.showWindow(nil)
-            if wc.tabs.docs.count == 1 && wc.model.file == nil { wc.open(url) } else { wc.addTab(url) }
+            if wc.tabs.docs.count == 1 && wc.model.requestedURL == nil { wc.open(url) } else { wc.addTab(url) }
         } else {
             newWindow()?.open(url)
         }

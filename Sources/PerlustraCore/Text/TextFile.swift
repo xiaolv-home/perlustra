@@ -16,7 +16,11 @@ public struct TextFileFormat: Sendable, Equatable {
 
     /// Reads a file: its text with "\n" line endings, and the format to write it back in.
     public static func read(_ url: URL) throws -> (String, TextFileFormat) {
-        let data = try Data(contentsOf: url)
+        try decode(Data(contentsOf: url))
+    }
+
+    /// Decode the same bytes the caller used to identify the on-disk version.
+    public static func decode(_ data: Data) -> (String, TextFileFormat) {
         let (raw, enc) = TextEncodingDetector.decode(data)
         let ending = dominantLineEnding(raw)
         let text = ending == "\n" ? raw : raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")

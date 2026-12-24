@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Testing
 import PerlustraCore
 @testable import PerlustraApp
@@ -36,6 +36,63 @@ struct AIWorkspaceTests {
             AIToolCall(id: "1", name: "open_file", arguments: "{\"path\":\"a.txt\"}"), AIJSON.object(["path": .string("a.txt")]))
         #expect(!out.isError)
         #expect(workspace.opened.map(\.lastPathComponent) == ["a.txt"])
+    }
+
+    @Test("AI 请求期间切换目录或同一标签的文件，读文件和编辑目标不能跟着变")
+    func fixedRequestDocument() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = dir.appendingPathComponent("first.txt")
+        let second = dir.appendingPathComponent("second.txt")
+        try Data("first contents".utf8).write(to: first)
+        try Data("second contents".utf8).write(to: second)
+        let doc = FakeDocument(), workspace = FakeWorkspace()
+        let old = FakeEditable(), new = FakeEditable()
+        doc.file = FileContext(url: first)
+        doc.renderer = old
+        workspace.aiDocument = doc
+        workspace.aiBrowsingFolder = dir
+        let tools = toolbox(workspace)
+        #expect(tools.documentTools === old)
+        doc.file = FileContext(url: second)
+        doc.renderer = new
+        workspace.aiBrowsingFolder = dir.deletingLastPathComponent()
+        #expect(tools.currentFile == first)
+        #expect(tools.base == dir)
+        #expect(tools.documentTools == nil)
+        let output = await tools.run(AIToolCall(id: "1", name: "edit_test", arguments: "{}"), .object([:]))
+        #expect(output.isError)
+        #expect(new.edits == 0)
+        let read = await tools.run(AIToolCall(id: "2", name: "read_file", arguments: "{}"), .object([:]))
+        #expect(read.text.contains("first contents"))
+        #expect(!read.text.contains("second contents"))
+    }
+
+    private final class FakeEditable: Renderer, AIDocumentTools {
+        static let engineName = "Test"
+        static func canHandle(_ file: FileContext) -> Bool { true }
+        required init() {}
+        var edits = 0
+        var aiContext: String { "" }
+        var aiTools: [AIToolSpec] { [AIToolSpec("edit_test", "Edit", .object([:]))] }
+        func makeView(for file: FileContext, host: RenderHost) async throws -> NSView { NSView() }
+        func cleanup() {}
+        func aiRun(_ name: String, _ args: AIJSON) async -> AIToolOutput {
+            edits += 1
+            return AIToolOutput("edited")
+        }
+    }
+
+    @Test("AI 查看 PDF 页码越界时报错，不能把其他页当成所请求的页")
+    func invalidPDFPage() throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let pdf = repo.appendingPathComponent("fixtures/docs/outline.pdf")
+        #expect(throws: AIError.self) { try AIVision.load(pdf, page: 0) }
+        #expect(throws: AIError.self) { try AIVision.load(pdf, page: 13) }
+        #expect(throws: AIError.self) { try AIVision.load(pdf, page: Int.max) }
+        let (_, size) = try AIVision.load(pdf, page: 12)
+        #expect(size.width > 0 && size.height > 0)
     }
 
     @Test("用户指令替换默认原则，当前模型身份仍随请求提供")

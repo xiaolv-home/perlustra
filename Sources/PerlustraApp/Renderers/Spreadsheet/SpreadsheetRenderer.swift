@@ -38,7 +38,11 @@ final class SpreadsheetRenderer: NSObject, Renderer, ObservableObject, GridViewO
     @Published var searchInfo = ""
     @Published var headerRow = true
     /// One history per table, so ⌘Z never reaches into another tab sharing the window.
-    let history = UndoManager()
+    let history: UndoManager = {
+        let manager = UndoManager()
+        manager.groupsByEvent = false
+        return manager
+    }()
     var documentUndoManager: UndoManager? { history }
 
     /// The workbook and its unsaved changes; the grid only shows and edits it.

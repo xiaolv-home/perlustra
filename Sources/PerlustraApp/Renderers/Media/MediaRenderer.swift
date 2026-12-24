@@ -137,6 +137,7 @@ final class MediaRenderer: NSObject, Renderer, AVPictureInPictureControllerDeleg
         model.videoInfo = (codecs + [dynamicRange?.name].compactMap { $0 }).joined(separator: " · ")
         await loadMetadata(asset)
         await loadSubtitles(asset, item: item)
+        try Task.checkCancellation()
         wire(p, item: item)
 
         let stage = MediaStageView(model: model, videoView: videoView)
@@ -145,6 +146,7 @@ final class MediaRenderer: NSObject, Renderer, AVPictureInPictureControllerDeleg
 
         // Wait for readiness (or failure) so a broken file falls back immediately.
         try await waitUntilReady(item)
+        try Task.checkCancellation()
         if model.hasVideo, AVPictureInPictureController.isPictureInPictureSupported() {
             pip = AVPictureInPictureController(playerLayer: videoView.playerLayer)
             pip?.delegate = self
@@ -264,7 +266,13 @@ final class MediaRenderer: NSObject, Renderer, AVPictureInPictureControllerDeleg
         model.subtitleOptions = externalSubs.map { "外挂：" + $0.lastPathComponent } + legibleOptions.map { "内嵌：" + $0.displayName }
     }
 
+    private var subtitleTask: Task<Void, Never>?
+    private var subtitleGeneration = 0
+
     private func selectSubtitle(_ i: Int) {
+        subtitleTask?.cancel()
+        subtitleGeneration += 1
+        let generation = subtitleGeneration
         model.selectedSubtitle = i
         model.subtitleText = nil
         cues = []
@@ -272,8 +280,9 @@ final class MediaRenderer: NSObject, Renderer, AVPictureInPictureControllerDeleg
         guard i >= 0 else { return }
         if i < externalSubs.count {
             let u = externalSubs[i]
-            Task {
+            subtitleTask = Task { [weak self] in
                 let c = await Task.detached { SubtitleParser.parse(url: u) }.value
+                guard let self, !Task.isCancelled, self.subtitleGeneration == generation else { return }
                 self.cues = c
                 if c.isEmpty { self.host?.showNotice("字幕文件为空或格式无法识别：\(u.lastPathComponent)", style: .warning, action: nil) }
             }
@@ -334,6 +343,8 @@ final class MediaRenderer: NSObject, Renderer, AVPictureInPictureControllerDeleg
     func willBeReplaced() { player?.pause() }
 
     func cleanup() {
+        subtitleTask?.cancel()
+        subtitleGeneration += 1
         if let o = timeObserver { player?.removeTimeObserver(o) }
         timeObserver = nil
         statusObs = nil

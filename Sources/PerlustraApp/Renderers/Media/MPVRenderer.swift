@@ -21,6 +21,7 @@ final class MPVRenderer: NSObject, Renderer {
     private var mode = "embedded"
     private var subtitleIDs: [Int] = []
     private var videoParams = ""
+    private var replaced = false
 
     required override init() { super.init() }
 
@@ -64,6 +65,7 @@ final class MPVRenderer: NSObject, Renderer {
             p.command(["loadfile", file.url.path])
             DispatchQueue.main.asyncAfter(deadline: .now() + 12) { if !done { done = true; cont.resume(returning: false) } }
         }
+        try Task.checkCancellation()
         guard loaded else {
             p.destroy()
             player = nil
@@ -90,7 +92,7 @@ final class MPVRenderer: NSObject, Renderer {
         }
         p.onRenderFailure = { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, let file = self.file, self.mode == "embedded" else { return }
+                guard let self, !self.replaced, let file = self.file, self.mode == "embedded" else { return }
                 self.videoView?.glLayer.player = nil
                 self.player?.destroy()
                 self.player = nil
@@ -214,7 +216,11 @@ final class MPVRenderer: NSObject, Renderer {
         return v
     }
 
-    func willBeReplaced() { player?.command(["set", "pause", "yes"]) }
+    func willBeReplaced() {
+        replaced = true
+        player?.command(["set", "pause", "yes"])
+        if let p = externalProcess, p.isRunning { p.terminate() }
+    }
 
     func cleanup() {
         stage?.stop()

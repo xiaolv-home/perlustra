@@ -173,8 +173,8 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
             displayedStage = s.view
         }
         tabs.select(m)
-        window?.title = m.file?.name ?? "Perlustra"
-        window?.representedURL = m.file?.url
+        window?.title = m.requestedURL?.lastPathComponent ?? "Perlustra"
+        window?.representedURL = m.requestedURL
         window?.isDocumentEdited = m.renderer?.hasUnsavedChanges == true
         if let fr = m.renderer?.initialFirstResponder { window?.makeFirstResponder(fr) }
         m.rendererDidUpdate()
@@ -222,6 +222,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
         let next = m === model ? tabs.neighbour(of: m) : nil
         let stage = stages.removeValue(forKey: ObjectIdentifier(m))
         m.renderer?.willBeReplaced()
+        m.beginClosing()
         tabs.remove(m)
         if let next { show(next) }
         stage?.view.removeFromSuperview()
@@ -232,7 +233,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func document(for url: URL) -> ViewerModel? {
-        tabs.docs.first { $0.file?.url == url.standardizedFileURL }
+        tabs.docs.first { $0.requestedURL == url.standardizedFileURL }
     }
 
     var allDocuments: [ViewerModel] { tabs.docs }
@@ -242,7 +243,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
     @objc override func newWindowForTab(_ sender: Any?) { addTab(nil) }
     /// ⌘W: closes the tab; on an empty home page it closes the window.
     @objc func closeTabAction(_ sender: Any?) {
-        if tabs.docs.count == 1 && model.file == nil { window?.performClose(sender) } else { closeTab(model) }
+        if tabs.docs.count == 1 && model.requestedURL == nil { window?.performClose(sender) } else { closeTab(model) }
     }
     @objc func nextTab(_ sender: Any?) { cycleTab(1) }
     @objc func previousTab(_ sender: Any?) { cycleTab(-1) }
@@ -511,7 +512,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSTool
 extension ViewerModel: AIDocument {}
 
 extension ViewerWindowController: AIWorkspace {
-    var aiDocument: AIDocument? { model }
+    var aiDocument: AIDocument? { model.isReady ? model : nil }
     var aiBrowsingFolder: URL? { browser.dir }
     func aiOpen(_ url: URL) {
         if let existing = document(for: url) { select(existing) } else { addTab(url) }

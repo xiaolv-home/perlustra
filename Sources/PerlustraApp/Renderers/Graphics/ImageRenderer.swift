@@ -37,6 +37,10 @@ final class ImageRenderer: NSObject, Renderer, ObservableObject {
     private let surface = ImageSurface()
     private var source: CGImageSource?
     private var decoded: DecodedImage?
+    private var decodeTask: Task<Void, Never>?
+    private var decodeGeneration = 0
+    private var displayedPage = 0
+    private var displayedRotation = 0
     private var rotation = 0  // quarter turns clockwise
     private var props: [String: Any] = [:]
     private var animating = false
@@ -78,6 +82,7 @@ final class ImageRenderer: NSObject, Renderer, ObservableObject {
         let d = try await decode(index: start)
         try Task.checkCancellation()
         decoded = d
+        displayedPage = start
 
         scroll.contentView = CenteringClipView()
         scroll.documentView = surface
@@ -301,29 +306,51 @@ final class ImageRenderer: NSObject, Renderer, ObservableObject {
         guard decoded != nil else { return }
         setAnimationStopped(true)
         rotation = (rotation + d + 4) % 4
-        Task {
-            guard let dec = try? await decode(index: page) else { return }
-            decoded = dec
-            apply(dec)
-            fit()
-            host?.rendererDidUpdate()
-        }
+        updateImage()
     }
 
     func showPage(_ p: Int) {
         guard p >= 0, p < pageCount, p != page else { return }
         page = p
-        Task {
-            if let d = try? await decode(index: p) {
-                decoded = d
-                apply(d)
-                fit()
-                host?.rendererDidUpdate()
+        updateImage()
+    }
+
+    private func updateImage() {
+        decodeTask?.cancel()
+        decodeGeneration += 1
+        let generation = decodeGeneration
+        let requestedPage = page
+        let requestedRotation = rotation
+        // ImageIO reads the shared source. Finish the prior decode before using it again.
+        let previous = decodeTask
+        decodeTask = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, self.decodeGeneration == generation else { return }
+            do {
+                let image = try await self.decode(index: requestedPage)
+                guard !Task.isCancelled, self.decodeGeneration == generation else { return }
+                self.decoded = image
+                self.displayedPage = requestedPage
+                self.displayedRotation = requestedRotation
+                if let source = self.source {
+                    self.props = (CGImageSourceCopyPropertiesAtIndex(source, requestedPage, nil) as? [String: Any]) ?? [:]
+                }
+                self.apply(image)
+                self.fit()
+                self.host?.rendererDidUpdate()
+            } catch {
+                guard !Task.isCancelled, self.decodeGeneration == generation else { return }
+                self.page = self.displayedPage
+                self.rotation = self.displayedRotation
+                self.host?.showNotice(error.localizedDescription, style: .warning, action: nil)
             }
         }
     }
 
     func cleanup() {
+        decodeGeneration += 1
+        decodeTask?.cancel()
+        decodeTask = nil
         setAnimationStopped(true)
         if let o = frameObserver { NotificationCenter.default.removeObserver(o) }
         surface.detach()
@@ -362,7 +389,7 @@ final class ImageRenderer: NSObject, Renderer, ObservableObject {
         var parts = ["\(Int(d.pixelSize.width)) × \(Int(d.pixelSize.height)) px"]
         if let cs = colorSpaceName { parts.append(cs) }
         if d.isHDR { parts.append("HDR") }
-        if pageCount > 1 { parts.append(animating ? "\(pageCount) 帧" : (isIconFamily ? "\(pageCount) 种尺寸" : "第 \(page + 1)/\(pageCount) 页")) }
+        if pageCount > 1 { parts.append(animating ? "\(pageCount) 帧" : (isIconFamily ? "\(pageCount) 种尺寸" : "第 \(displayedPage + 1)/\(pageCount) 页")) }
         return parts.joined(separator: " · ")
     }
 
